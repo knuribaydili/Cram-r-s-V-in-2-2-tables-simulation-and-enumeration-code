@@ -1,0 +1,3322 @@
+RUN_SIMULATION <- TRUE     
+RUN_REALDATA   <- TRUE     
+RUN_HPD        <- TRUE     
+RUN_SUBMISSION_FIGS <- TRUE  
+RUN_ICP        <- TRUE       
+
+CFG <- list(
+
+  SMOKE_TEST        = FALSE,   
+  N_REP             = 10000,   
+  N_BOOT            = 600,     
+  N_POST            = 2000,    
+
+  NS                = c(20, 40, 80, 150, 300),
+  TARGET_VS         = c(0.00, 0.05, 0.10, 0.30, 0.50),  
+  PI1S              = c(0.50, 0.25),                
+  P1S               = c(0.30, 0.10),                
+                               
+  SCHEMES           = c("product-binomial", "multinomial"),
+  MIN_GROUP_N       = 5,
+
+  CONF_LEVEL        = 0.95,
+  DEGENERATE_RULE   = "margin",# "margin" (onerilen) | "cell" (eski) | "none"
+
+  N_CORES           = 8L, 
+  SENS_RUN          = TRUE,
+  SENS_RULES        = c("margin", "cell", "none"),
+  SENS_NS           = c(20, 40, 150),
+  SENS_TARGET_VS    = c(0.00, 0.05, 0.30),
+  SENS_PI1S         = c(0.25),
+  SENS_P1S          = c(0.10, 0.30),
+  SENS_SCHEMES      = c("product-binomial"),
+  SENS_N_REP        = NULL,    
+
+  MAX_MINUTES       = Inf,     
+  FRESH_START       = FALSE,
+  MASTER_SEED       = 20260810,
+  CODE_VERSION      = "6.2.3-revision1",
+  RUN_SELF_CHECK    = TRUE,
+
+  SHOW_PROGRESS     = TRUE,
+  PROGRESS_EVERY_PCT= 5,       
+  PROGRESS_REFRESH_S= 2,      
+
+  OUT_DIR           = "",
+  OUT_SUBDIR        = "",      
+  FILE_PREFIX       = "cramerV",
+  SAVE_RDS          = TRUE,
+  FIG_WIDTH         = 13, FIG_HEIGHT = 9, FIG_DPI = 300, SAVE_PDF = TRUE,
+
+  PLOT_METHODS      = c("NCP-2sided", "NCP-1sided-adj", "Fisher-z-n3",
+                        "Boot-percentile", "Bayes-Jeffreys",
+                        "Bayes-Jeffreys-HPD", "Suff-percentile"),
+  PLOT_ESTIMATORS   = c("PlugIn_Vhat", "Bergsma2013", "BootMean_Conventional",
+                        "BootMean_Sufficient", "BootMean_Subsample63"),
+
+  BAND_LO           = 0.925, BAND_HI = 0.975
+)
+
+RCFG <- list(
+
+  N_BOOT            = 20000,   
+                               
+  N_POST            = 20000,   
+  CONF_LEVEL        = 0.95,
+  DEGENERATE_RULE   = "margin",
+  N_REPEAT          = 5,
+
+  N_CORES           = 8L,   
+
+  SUBSAMPLE_N       = 40,
+
+  MASTER_SEED       = 20260810,
+
+  SHOW_PROGRESS     = TRUE,
+
+  FIG_WIDTH         = 11,
+  FIG_HEIGHT        = 8,
+  FIG_DPI           = 300,
+  SAVE_PDF          = TRUE
+)
+
+HCFG <- list(
+  N_REP        = 1500,             
+  N_POST_GRID  = c(2000, 10000),   
+  BW_GRID      = c(0.5, 1, 2),     
+  CONF_LEVEL   = 0.95,
+  CELLS = list(c(n = 20,  pi1 = 0.50, p1 = 0.30),
+               c(n = 40,  pi1 = 0.50, p1 = 0.30),
+               c(n = 150, pi1 = 0.50, p1 = 0.30),
+               c(n = 40,  pi1 = 0.25, p1 = 0.10)),
+  MASTER_SEED  = 20260810,
+  MAKE_PLOT    = TRUE,
+  SHOW_PROGRESS = TRUE
+)
+
+
+need <- c("foreach", "doParallel", "parallel", "ggplot2")
+miss <- need[!vapply(need, requireNamespace, logical(1), quietly = TRUE)]
+if (length(miss)) stop("Missing package(s): ", paste(miss, collapse = ", "),
+                       "\n  install.packages(c(\"",
+                       paste(miss, collapse = "\",\""), "\"))")
+suppressPackageStartupMessages({
+  library(foreach); library(doParallel); library(parallel); library(ggplot2)
+})
+
+RUN_TAG <- format(Sys.time(), "%Y%m%d_%H%M%S")
+
+OUT_ROOT_DIR <- if (is.null(CFG$OUT_DIR) || !nzchar(CFG$OUT_DIR)) getwd() else CFG$OUT_DIR
+OUT <- if (is.null(CFG$OUT_SUBDIR) || !nzchar(CFG$OUT_SUBDIR)) OUT_ROOT_DIR else file.path(OUT_ROOT_DIR, CFG$OUT_SUBDIR)
+if (!dir.exists(OUT)) dir.create(OUT, recursive = TRUE)
+DIRS <- list(tab = file.path(OUT, "tablolar"),
+             fig = file.path(OUT, "grafikler"),
+             raw = file.path(OUT, "ham_veri"),
+             chk = file.path(OUT, "kontrol_noktalari"))
+for (d in c(OUT, unlist(DIRS)))
+  if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+
+pth <- function(...) {
+  f <- paste0(CFG$FILE_PREFIX, "_", ...)
+  sub <- if (grepl("\\.(png|pdf)$", f)) DIRS$fig
+         else if (grepl("^cramerV_(results_|log)", f)) DIRS$raw
+         else if (grepl("\\.(csv|xlsx)$", f)) DIRS$tab
+         else DIRS$raw
+  file.path(sub, f)
+}
+pth_raw <- function(...) file.path(DIRS$raw, paste0(CFG$FILE_PREFIX, "_", ...))
+LOGFILE <- pth_raw("log.txt")
+say <- function(...) { m <- paste0(...); cat(m); cat(m, file = LOGFILE, append = TRUE) }
+
+TOTAL_START <- Sys.time()
+CHECKPOINTS_REUSED <- 0L
+SECTION_TIMES <- new.env(parent = emptyenv())
+section_timer <- function(name) {
+  t0 <- Sys.time()
+  function() {
+    el <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+    assign(name, el, envir = SECTION_TIMES); el
+  }
+}
+
+RNGkind("L'Ecuyer-CMRG", "Inversion", "Rejection")
+say("\n", strrep("-", 72), "\n")
+say(" Yazilim ortami / software environment\n")
+say(strrep("-", 72), "\n")
+say(paste(utils::capture.output(utils::sessionInfo()), collapse = "\n"), "\n")
+say(sprintf("RNG: %s\n", paste(RNGkind(), collapse = " / ")))
+.cpu <- tryCatch({
+  if (.Platform$OS.type == "windows") {
+    z <- system("wmic cpu get name", intern = TRUE, ignore.stderr = TRUE)
+    trimws(paste(z[nzchar(trimws(z)) & !grepl("^Name", z)], collapse = " "))
+  } else if (file.exists("/proc/cpuinfo")) {
+    z <- grep("model name", readLines("/proc/cpuinfo"), value = TRUE)[1]
+    trimws(sub(".*:", "", z))
+  } else trimws(system("sysctl -n machdep.cpu.brand_string", intern = TRUE))
+}, error = function(e) NA_character_)
+say(sprintf("CPU: %s | cekirdek (mantiksal): %s | kullanilan: %d\n",
+            if (is.na(.cpu) || !nzchar(.cpu)) "bilinmiyor" else .cpu,
+            tryCatch(parallel::detectCores(), error = function(e) NA),
+            CFG$N_CORES))
+say(strrep("-", 72), "\n\n")
+
+HAS_MASS <- requireNamespace("MASS", quietly = TRUE)
+if (isTRUE(RUN_REALDATA) && !HAS_MASS)
+  stop("RUN_REALDATA = TRUE requires the MASS package.\n",
+       "  install.packages(\"MASS\")")
+
+export_to_workers <- function(cl) {
+  invisible(clusterEvalQ(cl, RNGkind("L'Ecuyer-CMRG", "Inversion", "Rejection")))
+  nm <- setdiff(ls(envir = globalenv(), all.names = TRUE), ".Random.seed")
+  fn <- nm[vapply(nm, function(x) is.function(get(x, envir = globalenv())),
+                  logical(1))]
+  konst <- intersect(c("METHOD_LEVELS", "PE_LEVELS", "CFG", "RCFG", "HCFG",
+                       "ICFG", "MAIN_CI_METHODS", "BOUNDARY_CI_METHODS"), nm)
+  clusterExport(cl, c(fn, konst), envir = globalenv())
+  invisible(TRUE)
+}
+
+code_fingerprint <- function() {
+  core <- c("cv_from_counts", "bergsma_V", "make_scenario", "solve_p2",
+            "cp_int", "V_exact_core", "V_proj", "valid_ci", "safe_conditional",
+            "safe_min", "safe_max", "safe_mean", "safe_med", "safe_q",
+            "rect_minmax_V", "box_minmax_V",
+            "ci_exact_pb", "exact_pb_table", "ci_exact_mn",
+            "exact_pb_table_cached", "ci_exact_mn_cached",
+            "V_pop_mn_strict", "enumerate_tables_mn", "coverage_at_mn",
+            "multinomial_weights", "icp_stream_mcse_at",
+            "make_nu", "occupancy_pmf", "rmvhyper4", "V_pop_pb", "V_pop_mn",
+            "se_delta_pb", "se_delta_mn", "one_replication", "run_one_scenario",
+            "hdi_sorted", "hdi_naive", "q_sorted", ".ncp_solve",
+            "ncp_cache_build", "ncp_cache_get", "ci_perc", "ci_bc_bca",
+            "ci_boot_t", "ci_wald", "ci_fisherz", "ci_bayes_pb", "ci_bayes_mn",
+            "accel_pb", "accel_mn", "point_block")
+  core <- core[vapply(core, exists, logical(1))]
+  src <- unlist(lapply(core, function(f) deparse(get(f))))
+  if (exists("METHOD_LEVELS")) src <- c(src, paste(METHOD_LEVELS, collapse = "|"))
+  if (exists("PE_LEVELS"))     src <- c(src, paste(PE_LEVELS, collapse = "|"))
+  tf <- tempfile(); writeLines(src, tf)
+  h <- unname(tools::md5sum(tf)); unlink(tf); h
+}
+
+cv_from_counts <- function(a, b, c, d, rule = "margin") {
+  a <- as.numeric(a); b <- as.numeric(b); c <- as.numeric(c); d <- as.numeric(d)
+  fixed <- switch(rule,
+    margin = (a + b == 0) | (c + d == 0) | (a + c == 0) | (b + d == 0),
+    cell   = (a == 0) | (b == 0) | (c == 0) | (d == 0),
+    none   = rep(FALSE, length(a)),
+    stop("Bilinmeyen rule: ", rule))
+  if (any(fixed)) {
+    a[fixed] <- a[fixed] + 0.5; b[fixed] <- b[fixed] + 0.5
+    c[fixed] <- c[fixed] + 0.5; d[fixed] <- d[fixed] + 0.5
+  }
+  n1 <- a + c; n2 <- b + d; N <- n1 + n2; r1 <- a + b; r2 <- c + d
+  ea <- r1 * n1 / N; eb <- r1 * n2 / N
+  ec <- r2 * n1 / N; ed <- r2 * n2 / N
+  chi <- (a - ea)^2 / ea + (b - eb)^2 / eb + (c - ec)^2 / ec + (d - ed)^2 / ed
+  list(V = sqrt(chi / N), chi2 = chi, n = N, fixed = fixed)
+}
+
+bergsma_V <- function(chi2, n) {
+  num <- pmax(0, chi2 / n - 1 / (n - 1))
+  den <- pmax(.Machine$double.eps, (n - 2) / (n - 1))
+  sqrt(num / den)
+}
+
+
+V_pop_pb <- function(p1, p2, pi1) {
+  pi2 <- 1 - pi1
+  pbar <- pi1 * p1 + pi2 * p2
+  s <- sqrt(pbar * (1 - pbar))
+  out <- ifelse(s > 0, abs(p1 - p2) * sqrt(pi1 * pi2) / ifelse(s > 0, s, 1), 0)
+  pmin(pmax(out, 0), 1)
+}
+
+V_pop_mn <- function(p11, p12, p21, p22) {
+  r1 <- p11 + p12; r2 <- p21 + p22
+  c1 <- p11 + p21; c2 <- p12 + p22
+  den <- sqrt(r1 * r2 * c1 * c2)
+  out <- ifelse(den > 0, abs(p11 * p22 - p12 * p21) / ifelse(den > 0, den, 1), 0)
+  pmin(pmax(out, 0), 1)
+}
+
+se_delta_pb <- function(p1, p2, n1, n2, pi1, h = 1e-5) {
+  cl <- function(x) pmin(pmax(x, 1e-9), 1 - 1e-9)
+  g1 <- (V_pop_pb(cl(p1 + h), p2, pi1) - V_pop_pb(cl(p1 - h), p2, pi1)) / (2 * h)
+  g2 <- (V_pop_pb(p1, cl(p2 + h), pi1) - V_pop_pb(p1, cl(p2 - h), pi1)) / (2 * h)
+  sqrt(pmax(0, g1^2 * p1 * (1 - p1) / n1 + g2^2 * p2 * (1 - p2) / n2))
+}
+
+se_delta_mn <- function(p11, p12, p21, p22, n, h = 1e-5) {
+  f <- function(q11, q12, q21, q22) V_pop_mn(q11, q12, q21, q22)
+  g11 <- (f(p11 + h, p12, p21, p22) - f(p11 - h, p12, p21, p22)) / (2 * h)
+  g12 <- (f(p11, p12 + h, p21, p22) - f(p11, p12 - h, p21, p22)) / (2 * h)
+  g21 <- (f(p11, p12, p21 + h, p22) - f(p11, p12, p21 - h, p22)) / (2 * h)
+  g22 <- (f(p11, p12, p21, p22 + h) - f(p11, p12, p21, p22 - h)) / (2 * h)
+  s1 <- g11^2 * p11 + g12^2 * p12 + g21^2 * p21 + g22^2 * p22
+  s2 <- g11 * p11 + g12 * p12 + g21 * p21 + g22 * p22
+  sqrt(pmax(0, (s1 - s2^2) / n))
+}
+
+
+solve_p2 <- function(target_V, p1, pi1) {
+  if (target_V <= 0) return(p1)                     
+  f <- function(p2) V_pop_pb(p1, p2, pi1) - target_V
+  hi <- 1 - 1e-8
+  if (f(hi) < 0) return(NA_real_)                   
+  stats::uniroot(f, c(p1 + 1e-10, hi), tol = 1e-12)$root
+}
+
+make_scenario <- function(n, target_V, pi1, p1 = 0.30) {
+  n1 <- floor(n * pi1); n2 <- n - n1
+  pi1_eff <- n1 / n                       
+  p2 <- solve_p2(target_V, p1, pi1_eff)
+  if (is.na(p2)) return(NULL)
+  pi2_eff <- 1 - pi1_eff
+  list(n = n, n1 = n1, n2 = n2,
+       pi1_nom = pi1, pi1 = pi1_eff, p1 = p1, p2 = p2,
+       true_V = V_pop_pb(p1, p2, pi1_eff),
+       cells = c(p11 = pi1_eff * p1,       p12 = pi2_eff * p2,
+                 p21 = pi1_eff * (1 - p1), p22 = pi2_eff * (1 - p2)))
+}
+
+pi1_effective <- function(n, pi1_nom) floor(n * pi1_nom) / n
+
+
+
+occupancy_pmf <- function(n) {
+  p <- numeric(n + 1L); p[2L] <- 1                  
+  if (n >= 2L) for (ball in 2L:n) {
+    k <- 0L:n
+    new <- p * (k / n)
+    new[-1L] <- new[-1L] + p[-(n + 1L)] * ((n - 0L:(n - 1L)) / n)
+    p <- new
+  }
+  p                                                
+}
+
+make_nu <- function(n) {
+  pmf <- occupancy_pmf(n)
+  k <- which(pmf > 1e-14) - 1L
+  pr <- pmf[k + 1L] / sum(pmf[k + 1L])
+  ratio <- n * sum(pr * ((n - k) / (k * (n - 1))))
+  list(k = k, pr = pr, mean = sum(k * pr), ratio = ratio, c = 1 / sqrt(ratio),
+       draw = function(m) sample(k, m, replace = TRUE, prob = pr))
+}
+
+rmvhyper4 <- function(counts, nu) {
+  n <- sum(counts)
+  x1 <- stats::rhyper(length(nu), counts[1], n - counts[1], nu)
+  rem <- n - counts[1]
+  x2 <- stats::rhyper(length(nu), counts[2], rem - counts[2], nu - x1)
+  rem2 <- rem - counts[2]
+  x3 <- stats::rhyper(length(nu), counts[3], rem2 - counts[3], nu - x1 - x2)
+  cbind(x1, x2, x3, nu - x1 - x2 - x3)
+}
+
+check_equivalence <- function(n1 = 20, p1 = 0.30, B = 20000, seed = 1,
+                              tol_sd = 4) {
+  RNGkind("L'Ecuyer-CMRG", "Inversion", "Rejection"); set.seed(seed)
+  g <- stats::rbinom(n1, 1, p1); a <- sum(g)
+  lit <- vapply(seq_len(B), function(i) {
+    u <- unique(sample.int(n1, n1, replace = TRUE)); c(length(u), sum(g[u]))
+  }, numeric(2))
+  nu <- make_nu(n1); v <- nu$draw(B)
+  sc <- stats::rhyper(B, a, n1 - a, v)
+
+  cmp <- function(x, y, nm) {
+    d  <- mean(x) - mean(y)
+    se <- sqrt(stats::var(x) / length(x) + stats::var(y) / length(y))
+    z  <- if (se > 0) d / se else 0
+    cat(sprintf("    %-14s literal=%8.4f  shortcut=%8.4f  diff=%+8.4f (%.1f SE)\n",
+                nm, mean(x), mean(y), d, z))
+    abs(z) <= tol_sd
+  }
+  cat("  check_equivalence(): numerical check of the Proposition 1 implementation\n")
+  ok1 <- cmp(lit[1, ], v,  "E[nu]")
+  ok2 <- cmp(lit[2, ], sc, "E[a*]")
+  ok3 <- cmp(lit[2, ]^2, sc^2, "E[a*^2]")
+  ks <- sort(unique(c(lit[2, ], sc)))
+  pl <- vapply(ks, function(k) mean(lit[2, ] == k), numeric(1))
+  ps <- vapply(ks, function(k) mean(sc == k), numeric(1))
+  se_k <- sqrt(pl * (1 - pl) / B + ps * (1 - ps) / B)
+  z_k  <- abs(pl - ps) / pmax(se_k, 1e-12)
+  mx <- max(abs(pl - ps)); mz <- max(z_k)
+  cat(sprintf("    %-14s max diff=%.4f  (max z=%.1f, tolerance %.1f SE)\n",
+              "P(a* = k)", mx, mz, tol_sd))
+  ok4 <- mz <= tol_sd
+  if (all(c(ok1, ok2, ok3, ok4))) cat("    RESULT: within tolerance - implementation consistent\n")
+  else warning("check_equivalence(): sapma toleransi asti; uygulamayi inceleyin.")
+  invisible(all(c(ok1, ok2, ok3, ok4)))
+}
+
+
+q_sorted <- function(xs, p) {
+  m <- length(xs)
+  h <- (m - 1) * p + 1
+  lo <- floor(h); hi <- ceiling(h)
+  lo <- pmin(pmax(lo, 1L), m); hi <- pmin(pmax(hi, 1L), m)
+  xs[lo] + (h - lo) * (xs[hi] - xs[lo])
+}
+
+.ncp_solve <- function(chi2, target, df = 1) {
+  if (!is.finite(chi2)) return(NA_real_)
+  if (stats::pchisq(chi2, df, ncp = 0) < target) return(0)
+  f <- function(lam) stats::pchisq(chi2, df, ncp = lam) - target
+  hi <- max(10, 4 * chi2 + 20)
+  it <- 0L
+  while (f(hi) > 0 && it < 60L) { hi <- hi * 2; it <- it + 1L }
+  if (f(hi) > 0) return(hi)
+  stats::uniroot(f, c(0, hi), tol = 1e-9)$root
+}
+
+ncp_cache_build <- function(chi2_vec, n, level = 0.95, df = 1) {
+  al <- 1 - level
+  u  <- unique(round(chi2_vec, 8))
+  lL <- vapply(u, .ncp_solve, numeric(1), target = 1 - al / 2)  
+  lU <- vapply(u, .ncp_solve, numeric(1), target = al / 2)      
+  l1 <- vapply(u, .ncp_solve, numeric(1), target = 1 - al)    
+  adj <- function(x) {                        
+    if (n <= 2) return(x)
+    pmin(1, sqrt(pmax(0, x^2 - 1 / (n - 1)) * (n - 1) / (n - 2)))
+  }
+  list(key = u,
+       s2_lo = sqrt(lL / n),           s2_hi = pmin(1, sqrt(lU / n)),
+       df_lo = pmin(1, sqrt((df + lL) / n)), df_hi = pmin(1, sqrt((df + lU) / n)),
+       a1_lo = adj(sqrt(l1 / n)))
+}
+ncp_cache_get <- function(cache, chi2, which = c("s2", "df", "a1")) {
+  which <- match.arg(which)
+  i <- match(round(chi2, 8), cache$key)
+  switch(which,
+    s2 = c(cache$s2_lo[i], cache$s2_hi[i]),
+    df = c(cache$df_lo[i], cache$df_hi[i]),
+    a1 = c(cache$a1_lo[i], 1))
+}
+
+ci_fisherz <- function(V, n, level = 0.95, variant = c("n3", "n1")) {
+  variant <- match.arg(variant)
+  if (!is.finite(V)) return(c(NA_real_, NA_real_))
+  zq <- stats::qnorm(1 - (1 - level) / 2)
+  z <- atanh(pmin(V, 1 - 1e-9))
+  se <- if (variant == "n3") 1 / sqrt(max(n - 3, 1)) else 1 / sqrt(n - 1)
+  c(pmax(0, tanh(z - zq * se)), pmin(1, tanh(z + zq * se)))
+}
+
+ci_wald <- function(V, se, level = 0.95) {
+  if (!is.finite(V) || !is.finite(se)) return(c(NA_real_, NA_real_))
+  zq <- stats::qnorm(1 - (1 - level) / 2)
+  c(max(0, V - zq * se), min(1, V + zq * se))
+}
+
+ci_perc <- function(Vs_sorted, level = 0.95) {
+  Vs_sorted <- Vs_sorted[is.finite(Vs_sorted)]
+  if (length(Vs_sorted) < 20L) return(c(NA_real_, NA_real_))
+  al <- 1 - level
+  c(q_sorted(Vs_sorted, al / 2), q_sorted(Vs_sorted, 1 - al / 2))
+}
+
+ci_bc_bca <- function(Vs_sorted, V_hat, acc = 0, level = 0.95) {
+  Vs_sorted <- Vs_sorted[is.finite(Vs_sorted)]
+  if (length(Vs_sorted) < 20L || !is.finite(V_hat)) return(c(NA_real_, NA_real_))
+  if (!is.finite(acc)) acc <- 0
+  al <- 1 - level
+  m <- length(Vs_sorted)
+  prop <- (sum(Vs_sorted < V_hat) + 0.5 * sum(Vs_sorted == V_hat)) / m
+  prop <- min(max(prop, 1 / (2 * m)), 1 - 1 / (2 * m))
+  z0 <- stats::qnorm(prop)
+  za <- stats::qnorm(c(al / 2, 1 - al / 2))
+  num <- z0 + za
+  den <- 1 - acc * num
+  den[abs(den) < 1e-8] <- 1e-8
+  pr <- stats::pnorm(z0 + num / den)
+  pr <- pmin(pmax(pr, 1e-6), 1 - 1e-6)
+  c(q_sorted(Vs_sorted, pr[1]), q_sorted(Vs_sorted, pr[2]))
+}
+
+accel_pb <- function(a, b, n1, n2, rule = "margin") {
+  cnt <- c(a, n1 - a, b, n2 - b)
+  Vdel <- c(
+    if (a      > 0) cv_from_counts(a - 1, b, n1 - a,     n2 - b,     rule)$V else NA,
+    if (n1 - a > 0) cv_from_counts(a,     b, n1 - a - 1, n2 - b,     rule)$V else NA,
+    if (b      > 0) cv_from_counts(a, b - 1, n1 - a,     n2 - b,     rule)$V else NA,
+    if (n2 - b > 0) cv_from_counts(a, b,     n1 - a,     n2 - b - 1, rule)$V else NA)
+  ok <- is.finite(Vdel) & cnt > 0
+  if (!any(ok)) return(0)
+  w <- cnt[ok]; v <- Vdel[ok]
+  vbar <- sum(w * v) / sum(w)             
+  u <- vbar - v
+  s2 <- sum(w * u^2); s3 <- sum(w * u^3)
+  if (s2 <= 0) return(0)
+  s3 / (6 * s2^1.5)
+}
+
+accel_mn <- function(counts, rule = "margin") {
+  Vdel <- numeric(4)
+  for (j in 1:4) {
+    if (counts[j] == 0) { Vdel[j] <- NA; next }
+    cc <- counts; cc[j] <- cc[j] - 1
+    Vdel[j] <- cv_from_counts(cc[1], cc[2], cc[3], cc[4], rule)$V
+  }
+  ok <- is.finite(Vdel) & counts > 0
+  if (!any(ok)) return(0)
+  w <- counts[ok]; v <- Vdel[ok]
+  vbar <- sum(w * v) / sum(w)
+  u <- vbar - v
+  s2 <- sum(w * u^2); s3 <- sum(w * u^3)
+  if (s2 <= 0) return(0)
+  s3 / (6 * s2^1.5)
+}
+
+ci_boot_t <- function(Vstar, SEstar, V_hat, SE_hat, level = 0.95) {
+  al <- 1 - level
+  ok <- is.finite(Vstar) & is.finite(SEstar) & SEstar > 1e-10
+  if (sum(ok) < 20 || !is.finite(SE_hat) || SE_hat <= 1e-10) return(c(NA, NA))
+  ts <- sort.int((Vstar[ok] - V_hat) / SEstar[ok], method = "quick")
+  ts <- ts[is.finite(ts)]
+  lo <- V_hat - q_sorted(ts, 1 - al / 2) * SE_hat
+  hi <- V_hat - q_sorted(ts, al / 2)     * SE_hat
+  c(max(0, lo), min(1, hi))
+}
+
+hdi_sorted <- function(xs, level = 0.95, boundary = 0, bw_factor = 1) {
+  m <- length(xs)
+  k <- max(1L, floor(level * m))
+  if (k >= m) return(c(xs[1L], xs[m]))
+  i <- which.min(xs[(k + 1L):m] - xs[1L:(m - k)])
+  inner <- c(xs[i], xs[i + k])
+  qb <- xs[k]                                  
+  sdx <- stats::sd(xs); iqr <- stats::IQR(xs) / 1.349
+  h <- bw_factor * 0.9 *
+       min(c(sdx, iqr)[c(sdx, iqr) > 0], na.rm = TRUE) * m^(-1 / 5)
+  if (!is.finite(h) || h <= 0) return(inner)
+  f_b <- sum(xs <= boundary + h) / (m * h)             
+  f_q <- sum(xs > qb - h & xs < qb + h) / (m * 2 * h)
+  if (f_b >= f_q) c(boundary, qb) else inner
+}
+
+hdi_naive <- function(xs, level = 0.95) {
+  m <- length(xs)
+  k <- max(1L, floor(level * m))
+  if (k >= m) return(c(xs[1L], xs[m]))
+  i <- which.min(xs[(k + 1L):m] - xs[1L:(m - k)])
+  c(xs[i], xs[i + k])
+}
+
+ci_bayes_pb <- function(a, b, n1, n2, pi1, alpha_prior, n_post, level = 0.95) {
+  q1 <- stats::rbeta(n_post, a + alpha_prior, n1 - a + alpha_prior)
+  q2 <- stats::rbeta(n_post, b + alpha_prior, n2 - b + alpha_prior)
+  Vp <- sort.int(V_pop_pb(q1, q2, pi1), method = "quick")
+  al <- 1 - level
+  list(eti = c(q_sorted(Vp, al / 2), q_sorted(Vp, 1 - al / 2)),
+       hdi = hdi_sorted(Vp, level), hdi_naive = hdi_naive(Vp, level))
+}
+
+ci_bayes_mn <- function(counts, alpha_prior, n_post, level = 0.95) {
+  g <- matrix(stats::rgamma(4 * n_post, rep(counts + alpha_prior, each = n_post)),
+              nrow = n_post, ncol = 4)
+  g <- g / rowSums(g)
+  Vp <- sort.int(V_pop_mn(g[, 1], g[, 2], g[, 3], g[, 4]), method = "quick")
+  al <- 1 - level
+  list(eti = c(q_sorted(Vp, al / 2), q_sorted(Vp, 1 - al / 2)),
+       hdi = hdi_sorted(Vp, level), hdi_naive = hdi_naive(Vp, level))
+}
+
+
+PE_LEVELS <- c("PlugIn_Vhat", "Bergsma2013",
+               "BootMean_Conventional", "BootMean_Sufficient",
+               "BootMean_FixedM", "BootMean_Subsample63",
+               "BootMean_Parametric", "BiasCorrected_Conventional")
+
+point_block <- function(V_hat, V_berg, Vb, Vs, Vsr_raw = NULL,
+                        V_fixm, V_sub, V_par) {
+  mb <- mean(Vb); ms <- mean(Vs)
+  c(PlugIn_Vhat = V_hat,
+    Bergsma2013 = V_berg,
+    BootMean_Conventional = mb,
+    BootMean_Sufficient = ms,
+    BootMean_FixedM = mean(V_fixm),
+    BootMean_Subsample63 = mean(V_sub),
+    BootMean_Parametric = mean(V_par),
+    BiasCorrected_Conventional = 2 * V_hat - mb,
+    LEG_var_Conv = mean((Vb - mb)^2), LEG_mean_Conv = mb,
+    LEG_var_Suff = mean((Vs - ms)^2), LEG_mean_Suff = ms)
+}
+
+
+safe_conditional <- function(x, n_ok) ifelse(n_ok > 0, x / n_ok, NA_real_)
+
+safe_min  <- function(x) { x <- x[is.finite(x)]; if (length(x)) min(x)  else NA_real_ }
+safe_max  <- function(x) { x <- x[is.finite(x)]; if (length(x)) max(x)  else NA_real_ }
+safe_mean <- function(x) { x <- x[is.finite(x)]; if (length(x)) mean(x) else NA_real_ }
+safe_med  <- function(x) { x <- x[is.finite(x)]; if (length(x)) stats::median(x) else NA_real_ }
+safe_q    <- function(x, p) { x <- x[is.finite(x)]
+                              if (length(x)) unname(stats::quantile(x, p)) else NA_real_ }
+
+valid_ci <- function(lo, up, tol = 1e-9) {
+  is.finite(lo) & is.finite(up) & lo <= up & lo >= -tol & up <= 1 + tol
+}
+
+cp_int <- function(x, n, conf) {
+  if (n <= 0) return(c(0, 1))
+  a <- 1 - conf
+  lo <- if (x <= 0) 0 else stats::qbeta(a / 2, x, n - x + 1)
+  hi <- if (x >= n) 1 else stats::qbeta(1 - a / 2, x + 1, n - x)
+  c(lo, hi)
+}
+V_proj <- function(p1, p2, pi) {
+  n <- max(length(p1), length(p2), length(pi))
+  p1 <- rep_len(p1, n); p2 <- rep_len(p2, n); pi <- rep_len(pi, n)
+  d2 <- (p1 - p2)^2
+  A <- p1 * (1 - p1); B <- p2 * (1 - p2)
+  ta <- ifelse(pi >= 1, ifelse(A > 0, Inf, 0), A / (1 - pi))
+  tb <- ifelse(pi <= 0, ifelse(B > 0, Inf, 0), B / pi)
+  den <- d2 + ta + tb
+  out <- ifelse(d2 <= 0, 0,
+                ifelse(is.finite(den) & den > 0, sqrt(d2 / den), 0))
+  pmin(pmax(out, 0), 1)       
+}
+
+V_exact_core <- function(p1, p2, pi1) {
+  pbar <- pi1 * p1 + (1 - pi1) * p2
+  s <- sqrt(pbar * (1 - pbar))
+  ifelse(s > 0, abs(p1 - p2) * sqrt(pi1 * (1 - pi1)) / s, 0)
+}
+
+rect_minmax_V <- function(l1, u1, l2, u2, pi1) {
+  cv <- V_proj(c(l1, l1, u1, u1), c(l2, u2, l2, u2), pi1)
+  cv <- cv[is.finite(cv)]
+  overlap <- max(l1, l2) <= min(u1, u2)
+  list(lo = if (overlap) 0 else max(0, min(cv)),
+       up = min(1, max(cv)))
+}
+
+box_minmax_V <- function(lp, up_, l1, u1, l2, u2) {
+  P1 <- c(l1, l1, u1, u1); P2 <- c(l2, u2, l2, u2)
+  hi <- -Inf; lo <- Inf
+  for (k in seq_len(4L)) {
+    p1 <- P1[k]; p2 <- P2[k]
+    A <- p1 * (1 - p1); B <- p2 * (1 - p2)
+    cand <- c(lp, up_)
+    if (A + B > 0) {
+      ps <- sqrt(B) / (sqrt(A) + sqrt(B))
+      cand <- c(cand, min(max(ps, lp), up_))
+    }
+    v <- V_proj(p1, p2, cand); v <- v[is.finite(v)]
+    if (length(v)) { hi <- max(hi, max(v)); lo <- min(lo, min(v)) }
+  }
+  overlap <- max(l1, l2) <= min(u1, u2)
+  list(lo = if (overlap) 0 else max(0, lo),
+       up = min(1, hi))
+}
+
+ci_exact_pb <- function(a, b, n1, n2, level = 0.95) {
+  conf <- 1 - (1 - level) / 2          
+  I1 <- cp_int(a, n1, conf)
+  I2 <- cp_int(b, n2, conf)
+  r <- rect_minmax_V(I1[1], I1[2], I2[1], I2[2], n1 / (n1 + n2))
+  c(r$lo, r$up)
+}
+
+exact_pb_table <- function(n1, n2, level = 0.95) {
+  conf <- 1 - (1 - level) / 2
+  C1 <- t(vapply(0:n1, function(x) cp_int(x, n1, conf), numeric(2)))
+  C2 <- t(vapply(0:n2, function(x) cp_int(x, n2, conf), numeric(2)))
+  pi1 <- n1 / (n1 + n2)
+  Lo <- Up <- matrix(NA_real_, n1 + 1L, n2 + 1L)
+  for (i in 0:n1) for (j in 0:n2) {
+    r <- rect_minmax_V(C1[i + 1L, 1], C1[i + 1L, 2],
+                       C2[j + 1L, 1], C2[j + 1L, 2], pi1)
+    Lo[i + 1L, j + 1L] <- r$lo; Up[i + 1L, j + 1L] <- r$up
+  }
+  list(Lo = Lo, Up = Up)
+}
+
+exact_pb_table_cached <- local({
+  cache <- new.env(parent = emptyenv())
+  function(n1, n2, level = 0.95) {
+    k <- paste(n1, n2, level, sep = "|")
+    v <- cache[[k]]
+    if (!is.null(v)) return(v)
+    v <- exact_pb_table(n1, n2, level)
+    assign(k, v, envir = cache)
+    v
+  }
+})
+ci_exact_mn <- function(n11, n12, n21, n22, level = 0.95) {
+  n <- n11 + n12 + n21 + n22
+  if (n <= 0) return(c(NA_real_, NA_real_))
+  r1 <- n11 + n12; r2 <- n21 + n22
+  conf <- 1 - (1 - level) / 3          
+  Ip <- cp_int(r1, n, conf)
+  I1 <- if (r1 > 0) cp_int(n11, r1, conf) else c(0, 1)
+  I2 <- if (r2 > 0) cp_int(n21, r2, conf) else c(0, 1)
+  lp <- min(max(Ip[1], 0), 1); up_ <- min(max(Ip[2], 0), 1)
+  r <- box_minmax_V(lp, up_, I1[1], I1[2], I2[1], I2[2])
+  c(r$lo, r$up)
+}
+
+ci_exact_mn_cached <- local({
+  cache <- new.env(parent = emptyenv())
+  function(n11, n12, n21, n22, level = 0.95) {
+    k <- paste(n11, n12, n21, n22, level, sep = "|")
+    v <- cache[[k]]
+    if (!is.null(v)) return(v)
+    v <- ci_exact_mn(n11, n12, n21, n22, level)
+    assign(k, v, envir = cache)
+    v
+  }
+})
+
+
+METHOD_LEVELS <- c(
+  "NCP-2sided", "NCP-2sided-df", "NCP-1sided-adj",
+  "Fisher-z-n3", "Fisher-z-n1", "Wald-delta",
+  "Boot-percentile", "Boot-BC", "Boot-BCa", "Boot-t",
+  "Bayes-Jeffreys", "Bayes-uniform", "Bayes-Jeffreys-HPD",
+  "Bayes-Jeffreys-HPD-naive",
+  "Suff-percentile", "Suff-rescaled",
+  "Exact-CP-Projection")
+
+one_replication <- function(obs, sc, scheme, B, n_post, level, rule,
+                            ncp_cache, nu1, nu2, nu_all, ex = NULL) {
+  n <- sc$n
+  out <- matrix(NA_real_, nrow = length(METHOD_LEVELS), ncol = 2,
+                dimnames = list(METHOD_LEVELS, c("lo", "hi")))
+
+  if (scheme == "product-binomial") {
+    a <- obs$a; b <- obs$b; n1 <- sc$n1; n2 <- sc$n2; pi1 <- n1 / n
+    cvh <- cv_from_counts(a, b, n1 - a, n2 - b, rule)
+    V_hat <- cvh$V; chi2 <- cvh$chi2
+    ph1 <- a / n1; ph2 <- b / n2
+    SE_hat <- se_delta_pb(max(ph1, 1e-9), max(ph2, 1e-9), n1, n2, pi1)
+
+    as <- stats::rbinom(B, n1, ph1); bs <- stats::rbinom(B, n2, ph2)
+    cvb <- cv_from_counts(as, bs, n1 - as, n2 - bs, rule)
+    Vb <- cvb$V
+    Vb_sorted <- sort.int(Vb, method = "quick")
+    SEb <- se_delta_pb(pmax(as / n1, 1e-9), pmax(bs / n2, 1e-9), n1, n2, pi1)
+
+    v1 <- nu1$draw(B); v2 <- nu2$draw(B)
+    a2 <- stats::rhyper(B, a, n1 - a, v1)
+    b2 <- stats::rhyper(B, b, n2 - b, v2)
+    Vs <- cv_from_counts(a2, b2, v1 - a2, v2 - b2, rule)$V
+    Vs_sorted <- sort.int(Vs, method = "quick")
+    q1 <- ph1 + nu1$c * (a2 / v1 - ph1)
+    q2 <- ph2 + nu2$c * (b2 / v2 - ph2)
+    q1 <- pmin(pmax(q1, 0), 1); q2 <- pmin(pmax(q2, 0), 1)
+    Vsr <- sort.int(cv_from_counts(q1 * n1, q2 * n2, (1 - q1) * n1,
+                                  (1 - q2) * n2, rule)$V, method = "quick")
+
+    out["NCP-2sided", ]      <- ncp_cache_get(ncp_cache, chi2, "s2")
+    out["NCP-2sided-df", ]   <- ncp_cache_get(ncp_cache, chi2, "df")
+    out["NCP-1sided-adj", ]  <- ncp_cache_get(ncp_cache, chi2, "a1")
+    out["Fisher-z-n3", ]     <- ci_fisherz(V_hat, n, level, "n3")
+    out["Fisher-z-n1", ]     <- ci_fisherz(V_hat, n, level, "n1")
+    out["Wald-delta", ]      <- ci_wald(V_hat, SE_hat, level)
+    out["Boot-percentile", ] <- ci_perc(Vb_sorted, level)
+    out["Boot-BC", ]         <- ci_bc_bca(Vb_sorted, V_hat, 0, level)
+    out["Boot-BCa", ]        <- ci_bc_bca(Vb_sorted, V_hat,
+                                          accel_pb(a, b, n1, n2, rule), level)
+    out["Boot-t", ]          <- ci_boot_t(Vb, SEb, V_hat, SE_hat, level)
+    bj <- ci_bayes_pb(a, b, n1, n2, pi1, 0.5, n_post, level)
+    out["Bayes-Jeffreys", ]     <- bj$eti
+    out["Bayes-Jeffreys-HPD", ]       <- bj$hdi
+    out["Bayes-Jeffreys-HPD-naive", ] <- bj$hdi_naive
+    out["Bayes-uniform", ]      <- ci_bayes_pb(a, b, n1, n2, pi1, 1.0,
+                                               n_post, level)$eti
+    out["Exact-CP-Projection", ] <- if (is.null(ex))
+      ci_exact_pb(a, b, n1, n2, level) else
+      c(ex$Lo[a + 1L, b + 1L], ex$Up[a + 1L, b + 1L])
+    out["Suff-percentile", ] <- ci_perc(Vs_sorted, level)
+    out["Suff-rescaled", ]   <- ci_perc(Vsr, level)
+    m1 <- floor(n1 * 0.632); m2 <- floor(n2 * 0.632)
+    aM <- stats::rbinom(B, m1, ph1); bM <- stats::rbinom(B, m2, ph2)
+    V_fixm <- cv_from_counts(aM, bM, m1 - aM, m2 - bM, rule)$V
+    aS <- stats::rhyper(B, a, n1 - a, m1); bS <- stats::rhyper(B, b, n2 - b, m2)
+    V_sub <- cv_from_counts(aS, bS, m1 - aS, m2 - bS, rule)$V
+    aP <- stats::rbinom(B, n1, ph1); bP <- stats::rbinom(B, n2, ph2)
+    V_par <- cv_from_counts(aP, bP, n1 - aP, n2 - bP, rule)$V
+
+    pe <- point_block(V_hat, bergsma_V(chi2, n), Vb, Vs, Vsr_raw = NULL,
+                      V_fixm = V_fixm, V_sub = V_sub, V_par = V_par)
+    diag <- c(V_hat = V_hat, V_berg = bergsma_V(chi2, n),
+              ha_rate = mean(cvb$fixed), degenerate = as.numeric(cvh$fixed))
+
+  } else { 
+    cnt <- obs$counts
+    cvh <- cv_from_counts(cnt[1], cnt[2], cnt[3], cnt[4], rule)
+    V_hat <- cvh$V; chi2 <- cvh$chi2
+    ph <- cnt / n
+    SE_hat <- se_delta_mn(max(ph[1], 1e-9), max(ph[2], 1e-9),
+                          max(ph[3], 1e-9), max(ph[4], 1e-9), n)
+
+    M <- stats::rmultinom(B, n, ph)            
+    cvb <- cv_from_counts(M[1, ], M[2, ], M[3, ], M[4, ], rule)
+    Vb <- cvb$V; Vb_sorted <- sort.int(Vb, method = "quick")
+    SEb <- se_delta_mn(pmax(M[1, ], 1e-9) / n, pmax(M[2, ], 1e-9) / n,
+                       pmax(M[3, ], 1e-9) / n, pmax(M[4, ], 1e-9) / n, n)
+
+    v <- nu_all$draw(B)
+    H <- rmvhyper4(cnt, v)                     
+    Vs_sorted <- sort.int(cv_from_counts(H[, 1], H[, 2], H[, 3], H[, 4], rule)$V,
+                          method = "quick")
+    Q <- ph[col(H)] + nu_all$c * (H / v - ph[col(H)])
+    Q <- pmin(pmax(Q, 0), 1); Q <- Q / rowSums(Q)
+    Vsr <- sort.int(cv_from_counts(Q[, 1] * n, Q[, 2] * n, Q[, 3] * n,
+                                  Q[, 4] * n, rule)$V, method = "quick")
+
+    out["NCP-2sided", ]      <- ncp_cache_get(ncp_cache, chi2, "s2")
+    out["NCP-2sided-df", ]   <- ncp_cache_get(ncp_cache, chi2, "df")
+    out["NCP-1sided-adj", ]  <- ncp_cache_get(ncp_cache, chi2, "a1")
+    out["Fisher-z-n3", ]     <- ci_fisherz(V_hat, n, level, "n3")
+    out["Fisher-z-n1", ]     <- ci_fisherz(V_hat, n, level, "n1")
+    out["Wald-delta", ]      <- ci_wald(V_hat, SE_hat, level)
+    out["Boot-percentile", ] <- ci_perc(Vb_sorted, level)
+    out["Boot-BC", ]         <- ci_bc_bca(Vb_sorted, V_hat, 0, level)
+    out["Boot-BCa", ]        <- ci_bc_bca(Vb_sorted, V_hat,
+                                          accel_mn(cnt, rule), level)
+    out["Boot-t", ]          <- ci_boot_t(Vb, SEb, V_hat, SE_hat, level)
+    bj <- ci_bayes_mn(cnt, 0.5, n_post, level)
+    out["Bayes-Jeffreys", ]     <- bj$eti
+    out["Bayes-Jeffreys-HPD", ]       <- bj$hdi
+    out["Bayes-Jeffreys-HPD-naive", ] <- bj$hdi_naive
+    out["Bayes-uniform", ]      <- ci_bayes_mn(cnt, 1.0, n_post, level)$eti
+    out["Exact-CP-Projection", ] <- ci_exact_mn_cached(cnt[1], cnt[2],
+                                                       cnt[3], cnt[4], level)
+    out["Suff-percentile", ] <- ci_perc(Vs_sorted, level)
+    out["Suff-rescaled", ]   <- ci_perc(Vsr, level)
+    m <- floor(n * 0.632)
+    MM <- stats::rmultinom(B, m, ph)
+    V_fixm <- cv_from_counts(MM[1, ], MM[2, ], MM[3, ], MM[4, ], rule)$V
+    HS <- rmvhyper4(cnt, rep(m, B))
+    V_sub <- cv_from_counts(HS[, 1], HS[, 2], HS[, 3], HS[, 4], rule)$V
+    MP <- stats::rmultinom(B, n, ph)
+    V_par <- cv_from_counts(MP[1, ], MP[2, ], MP[3, ], MP[4, ], rule)$V
+
+    Vs <- Vs_sorted            
+    pe <- point_block(V_hat, bergsma_V(chi2, n), Vb, Vs, Vsr_raw = NULL,
+                      V_fixm = V_fixm, V_sub = V_sub, V_par = V_par)
+    diag <- c(V_hat = V_hat, V_berg = bergsma_V(chi2, n),
+              ha_rate = mean(cvb$fixed), degenerate = as.numeric(cvh$fixed))
+  }
+  list(ci = out, diag = diag, pe = pe)
+}
+
+fmt_hms <- function(s) {
+  if (!is.finite(s) || s < 0) return("--:--:--")
+  sprintf("%02d:%02d:%02d", floor(s / 3600), floor((s %% 3600) / 60),
+          round(s %% 60))
+}
+
+bar <- function(frac, width = 22) {
+  frac <- max(0, min(1, ifelse(is.finite(frac), frac, 0)))
+  k <- round(width * frac)
+  paste0("[", strrep("=", k), strrep(".", width - k), "]")
+}
+make_progress <- function(dir = NULL, job_id = 1L, n_jobs = 1L, label = "",
+                          to_console = FALSE, every_pct = 5) {
+  t0 <- Sys.time()
+  last <- -1
+  file <- if (!is.null(dir)) file.path(dir, sprintf("job_%05d.txt", job_id)) else NULL
+  write_state <- function(frac_inner) {
+    if (!is.null(file)) {
+      el <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+      try(writeLines(sprintf("%d|%.4f|%s|%.1f", job_id, frac_inner, label, el),
+                     file), silent = TRUE)
+    }
+  }
+  write_state(0)
+  list(
+    update = function(i, total) {
+      pct <- 100 * i / total
+      if (pct - last < every_pct && i < total) return(invisible(NULL))
+      last <<- pct
+      write_state(i / total)
+      if (isTRUE(to_console)) {
+        overall <- 100 * ((job_id - 1) + i / total) / n_jobs
+        el <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+        eta <- if (i > 0) el / i * (total - i) else NA_real_
+        cat(sprintf("\r  %s inner %5.1f%%  |  %s overall %5.1f%%  |  job %d/%d  %s  this job: elapsed %s remaining ~%s   ",
+                    bar(i / total, 14), pct, bar(overall / 100, 18), overall,
+                    job_id, n_jobs, label, fmt_hms(el), fmt_hms(eta)))
+        utils::flush.console()
+      }
+      invisible(NULL)
+    },
+    done = function() {
+      write_state(1)
+      if (isTRUE(to_console)) cat("\n")
+      invisible(NULL)
+    }
+  )
+}
+progress_line <- function(dir, n_done, n_jobs, t_start, phase = "Simulasyon") {
+  frac_partial <- 0
+  active <- character(0)
+  if (!is.null(dir) && dir.exists(dir)) {
+    fs <- list.files(dir, pattern = "^job_\\d+\\.txt$", full.names = TRUE)
+    for (f in fs) {
+      ln <- tryCatch(readLines(f, warn = FALSE), error = function(e) character(0))
+      if (!length(ln)) next
+      pr <- strsplit(ln[1], "|", fixed = TRUE)[[1]]
+      if (length(pr) < 3) next
+      fr <- suppressWarnings(as.numeric(pr[2]))
+      if (!is.finite(fr)) next
+      if (fr < 1) {                    
+        frac_partial <- frac_partial + fr
+        active <- c(active, sprintf("%s %3.0f%%", pr[3], 100 * fr))
+      }
+    }
+  }
+  overall <- 100 * (n_done + frac_partial) / n_jobs
+  el <- as.numeric(difftime(Sys.time(), t_start, units = "secs"))
+  eta <- if (overall > 0) el * (100 - overall) / overall else NA_real_
+  msg <- sprintf("\r  %s %s %5.1f%%  |  %d/%d jobs done  |  elapsed %s  remaining ~%s%s   ",
+                 phase, bar(overall / 100), overall, n_done, n_jobs,
+                 fmt_hms(el), fmt_hms(eta),
+                 if (length(active))
+                   paste0("  |  suren: ", paste(utils::head(active, 3), collapse = ", "),
+                          if (length(active) > 3) sprintf(" +%d", length(active) - 3) else "")
+                 else "")
+  cat(msg); utils::flush.console()
+  invisible(overall)
+}
+
+run_one_scenario <- function(n, target_V, pi1, scheme, R, B, n_post,
+                             level, rule, seed, p1 = 0.30, progress = NULL) {
+  sc <- make_scenario(n, target_V, pi1, p1)
+  if (is.null(sc)) return(NULL)                
+  RNGkind("L'Ecuyer-CMRG", "Inversion", "Rejection")
+  set.seed(seed)
+  t0 <- Sys.time()
+  tV <- sc$true_V
+
+  if (scheme == "product-binomial") {
+    A <- stats::rbinom(R, sc$n1, sc$p1); Bc <- stats::rbinom(R, sc$n2, sc$p2)
+    chi2_all <- cv_from_counts(A, Bc, sc$n1 - A, sc$n2 - Bc, rule)$chi2
+  } else {
+    M <- stats::rmultinom(R, n, sc$cells)    
+    chi2_all <- cv_from_counts(M[1, ], M[2, ], M[3, ], M[4, ], rule)$chi2
+  }
+
+  ncp_cache <- ncp_cache_build(chi2_all, n, level)
+
+  nu1 <- if (scheme == "product-binomial") make_nu(sc$n1) else NULL
+  nu2 <- if (scheme == "product-binomial") make_nu(sc$n2) else NULL
+  nu_all <- if (scheme == "multinomial") make_nu(n) else NULL
+  ex <- if (scheme == "product-binomial")
+    exact_pb_table_cached(sc$n1, sc$n2, level) else NULL
+  nm <- length(METHOD_LEVELS)
+  cov_ct <- numeric(nm); miss_lo <- numeric(nm); miss_hi <- numeric(nm)
+  w_sum <- numeric(nm); w_all <- matrix(NA_real_, R, nm)
+  zero_in <- numeric(nm); n_ok <- numeric(nm)
+  bad_ct <- numeric(nm)   
+  lo_sum <- numeric(nm); hi_sum <- numeric(nm)
+  Vhat_v <- numeric(R); Vberg_v <- numeric(R)
+  ha_v <- numeric(R); deg_v <- numeric(R)
+  PE <- matrix(NA_real_, R, 12)
+
+  for (i in seq_len(R)) {
+    if (!is.null(progress)) progress$update(i, R)  
+    obs <- if (scheme == "product-binomial") list(a = A[i], b = Bc[i])
+           else list(counts = M[, i])
+    rr <- one_replication(obs, sc, scheme, B, n_post, level, rule,
+                          ncp_cache, nu1, nu2, nu_all, ex)
+    ci <- rr$ci
+    fin <- is.finite(ci[, 1]) & is.finite(ci[, 2])
+    ok  <- valid_ci(ci[, 1], ci[, 2])
+    bad_ct <- bad_ct + (fin & !ok)
+    n_ok <- n_ok + ok
+    cov_ct  <- cov_ct  + (ok & ci[, 1] <= tV & tV <= ci[, 2])
+    miss_lo <- miss_lo + (ok & tV < ci[, 1])    
+    miss_hi <- miss_hi + (ok & tV > ci[, 2])    
+    zero_in <- zero_in + (ok & ci[, 1] <= 0)
+    w <- ci[, 2] - ci[, 1]; w_all[i, ] <- ifelse(ok, w, NA_real_)
+    w_sum <- w_sum + ifelse(ok, w, 0)
+    lo_sum <- lo_sum + ifelse(ok, ci[, 1], 0); hi_sum <- hi_sum + ifelse(ok, ci[, 2], 0)
+    Vhat_v[i] <- rr$diag[["V_hat"]]; Vberg_v[i] <- rr$diag[["V_berg"]]
+    ha_v[i] <- rr$diag[["ha_rate"]]; deg_v[i] <- rr$diag[["degenerate"]]
+    if (i == 1L) colnames(PE) <- names(rr$pe)
+    PE[i, ] <- rr$pe
+  }
+
+  mcse <- function(x) stats::sd(x) / sqrt(length(x))
+  var_mcse <- function(x) {
+    d <- x - mean(x); m2 <- mean(d^2); m4 <- mean(d^4)
+    sqrt(max(0, m4 - m2^2) / length(x))
+  }
+  pe_rows <- do.call(rbind, lapply(PE_LEVELS, function(k) {
+    ok_k <- is.finite(PE[, k])
+    nk <- sum(ok_k)
+    if (nk < 2L) { 
+      return(data.frame(estimator = k, bias = NA_real_, bias_mcse = NA_real_,
+                        variance = NA_real_, variance_mcse = NA_real_,
+                        mse = NA_real_, mse_mcse = NA_real_, rmse = NA_real_,
+                        n_computable = nk, prop_computable_pe = nk / R,
+                        row.names = NULL, stringsAsFactors = FALSE))
+    }
+    est <- PE[ok_k, k]
+    data.frame(estimator = k,
+               bias = mean(est) - tV, bias_mcse = mcse(est),
+               variance = stats::var(est), variance_mcse = var_mcse(est),
+               mse = mean((est - tV)^2), mse_mcse = mcse((est - tV)^2),
+               rmse = sqrt(mean((est - tV)^2)),
+               n_computable = nk, prop_computable_pe = nk / R,
+               row.names = NULL, stringsAsFactors = FALSE) }))
+  leg_row <- function(nm, vcol, mcol) {
+    ok <- is.finite(PE[, vcol]) & is.finite(PE[, mcol]); nk <- sum(ok)
+    if (nk < 2L)
+      return(data.frame(estimator = nm, bias = NA_real_, bias_mcse = NA_real_,
+                        variance = NA_real_, variance_mcse = NA_real_,
+                        mse = NA_real_, mse_mcse = NA_real_, rmse = NA_real_,
+                        n_computable = nk, prop_computable_pe = nk / R,
+                        row.names = NULL, stringsAsFactors = FALSE))
+    v <- PE[ok, vcol]; m <- PE[ok, mcol]; e <- v + (m - tV)^2
+    data.frame(estimator = nm, bias = mean(m) - tV, bias_mcse = mcse(m),
+               variance = mean(v), variance_mcse = mcse(v),
+               mse = mean(e), mse_mcse = mcse(e), rmse = NA_real_,
+               n_computable = nk, prop_computable_pe = nk / R,
+               row.names = NULL, stringsAsFactors = FALSE)
+  }
+  leg <- rbind(leg_row("LEGACY_Conventional", "LEG_var_Conv", "LEG_mean_Conv"),
+               leg_row("LEGACY_Sufficient",   "LEG_var_Suff", "LEG_mean_Suff"))
+  leg <- leg[, names(pe_rows)]
+  pe_tab <- cbind(scheme = scheme, n = n, target_V = target_V, true_V = tV,
+                  pi1 = pi1, p1 = sc$p1, p2 = sc$p2, R = R, B = B,
+                  rbind(pe_rows, leg))
+  paired_gain <- function(col_ref, col_alt) {
+    okp <- is.finite(PE[, col_ref]) & is.finite(PE[, col_alt])
+    Rpair <- sum(okp)
+    if (Rpair < 3L) return(c(mse_ref = NA_real_, mse_alt = NA_real_,
+      diff = NA_real_, diff_mcse = NA_real_, corr = NA_real_,
+      gain_pct = NA_real_, gain_se = NA_real_, gain_lo = NA_real_,
+      gain_hi = NA_real_, n_pair = Rpair))
+    a <- (PE[okp, col_ref] - tV)^2
+    b <- (PE[okp, col_alt] - tV)^2
+    d <- a - b
+    A <- mean(a); D <- mean(d)
+    S <- stats::cov(cbind(d, a)) / Rpair
+    g <- 100 * D / A
+    gr <- c(100 / A, -100 * D / A^2)
+    se <- sqrt(max(0, as.numeric(t(gr) %*% S %*% gr)))
+    c(mse_ref = A, mse_alt = mean(b), diff = D,
+      diff_mcse = sqrt(S[1, 1]), corr = stats::cor(a, b),
+      gain_pct = g, gain_se = se, gain_lo = g - 1.96 * se,
+      gain_hi = g + 1.96 * se, n_pair = Rpair)
+  }
+  pg <- paired_gain("BootMean_Conventional", "BootMean_Sufficient")
+  lok <- is.finite(PE[, "LEG_var_Conv"]) & is.finite(PE[, "LEG_mean_Conv"]) &
+         is.finite(PE[, "LEG_var_Suff"]) & is.finite(PE[, "LEG_mean_Suff"])
+  Lpair <- sum(lok)
+  la <- PE[lok, "LEG_var_Conv"] + (PE[lok, "LEG_mean_Conv"] - tV)^2
+  lb <- PE[lok, "LEG_var_Suff"] + (PE[lok, "LEG_mean_Suff"] - tV)^2
+  ld <- la - lb; LA <- mean(la); LD <- mean(ld)
+  LS <- stats::cov(cbind(ld, la)) / Lpair
+  lgr <- c(100 / LA, -100 * LD / LA^2)
+  gain_tab <- data.frame(
+    scheme = scheme, n = n, target_V = target_V, true_V = tV, pi1 = pi1,
+    p1 = sc$p1, R = R, B = B,
+    mse_correct_Conv = pg[["mse_ref"]], mse_correct_Suff = pg[["mse_alt"]],
+    mse_diff = pg[["diff"]], mse_diff_mcse = pg[["diff_mcse"]],
+    corr_sq_errors = pg[["corr"]], n_pair = pg[["n_pair"]],
+    gain_correct_pct = pg[["gain_pct"]], gain_correct_se = pg[["gain_se"]],
+    gain_correct_lo = pg[["gain_lo"]], gain_correct_hi = pg[["gain_hi"]],
+    mse_legacy_Conv = LA, mse_legacy_Suff = mean(lb),
+    within_var_Conv = mean(PE[lok, "LEG_var_Conv"]),
+    within_var_Suff = mean(PE[lok, "LEG_var_Suff"]),
+    bias2_legacy_Conv = mean((PE[lok, "LEG_mean_Conv"] - tV)^2),
+    bias2_legacy_Suff = mean((PE[lok, "LEG_mean_Suff"] - tV)^2),
+    gain_legacy_pct = 100 * LD / LA,
+    gain_legacy_se = sqrt(max(0, as.numeric(t(lgr) %*% LS %*% lgr))),
+    mse_PlugIn = mean((PE[, "PlugIn_Vhat"] - tV)^2),
+    mse_Bergsma = mean((PE[, "Bergsma2013"] - tV)^2),
+    row.names = NULL, stringsAsFactors = FALSE)
+  cov  <- ifelse(n_ok > 0, cov_ct / n_ok, NA_real_)
+  covu <- cov_ct / R
+  ci_tab <- data.frame(
+    scheme = scheme, n = n, target_V = target_V, true_V = tV,
+    pi1 = pi1, p1 = sc$p1, p2 = sc$p2, R = R, B = B, level = level,
+    method = factor(METHOD_LEVELS, levels = METHOD_LEVELS),
+    coverage = cov,
+    cov_mcse = sqrt(cov * (1 - cov) / n_ok),
+    coverage_uncond = covu,
+    cov_uncond_mcse = sqrt(covu * (1 - covu) / R),
+    miss_low  = safe_conditional(miss_lo, n_ok),
+    miss_high = safe_conditional(miss_hi, n_ok),
+    width_mean = safe_conditional(w_sum, n_ok),
+    width_median = apply(w_all, 2, stats::median, na.rm = TRUE),
+    lower_mean = safe_conditional(lo_sum, n_ok),
+    upper_mean = safe_conditional(hi_sum, n_ok),
+    prop_include_zero = safe_conditional(zero_in, n_ok),
+    prop_computable = n_ok / R,
+    prop_invalid = bad_ct / R,
+    Vhat_bias = mean(Vhat_v) - tV,
+    Vhat_mse  = mean((Vhat_v - tV)^2),
+    Berg_bias = mean(Vberg_v) - tV,
+    Berg_mse  = mean((Vberg_v - tV)^2),
+    haldane_rate_boot = mean(ha_v),
+    degenerate_rate_obs = mean(deg_v),
+    sd_Vhat = stats::sd(Vhat_v),
+    secs = as.numeric(difftime(Sys.time(), t0, units = "secs")),
+    row.names = NULL, stringsAsFactors = FALSE)
+
+  if (!is.null(progress)) progress$done()
+  list(ci = ci_tab, pe = pe_tab, gain = gain_tab)
+}
+
+analyse_table <- function(tab, scheme = "product-binomial", B = 20000,
+                          n_post = 20000, level = 0.95, rule = "margin",
+                          seed = 20260810) {
+  stopifnot(is.matrix(tab), all(dim(tab) == c(2, 2)))
+  RNGkind("L'Ecuyer-CMRG", "Inversion", "Rejection")
+  set.seed(seed)
+  a <- tab[1, 1]; b <- tab[1, 2]; c0 <- tab[2, 1]; d <- tab[2, 2]
+  n1 <- a + c0; n2 <- b + d; n <- n1 + n2
+  sc <- list(n = n, n1 = n1, n2 = n2, pi1 = n1 / n)
+  cvh <- cv_from_counts(a, b, c0, d, rule)
+  ncp_cache <- ncp_cache_build(cvh$chi2, n, level)
+  nu1    <- if (scheme == "product-binomial") make_nu(n1) else NULL
+  nu2    <- if (scheme == "product-binomial") make_nu(n2) else NULL
+  nu_all <- if (scheme == "multinomial")      make_nu(n)  else NULL
+  ex <- if (scheme == "product-binomial")
+    exact_pb_table_cached(n1, n2, level) else NULL
+  obs <- if (scheme == "product-binomial") list(a = a, b = b)
+         else list(counts = c(a, b, c0, d))
+  rr <- one_replication(obs, sc, scheme, B, n_post, level, rule,
+                        ncp_cache, nu1, nu2, nu_all, ex)
+  data.frame(
+    method = factor(METHOD_LEVELS, levels = METHOD_LEVELS),
+    V_hat = cvh$V, V_bergsma = bergsma_V(cvh$chi2, n),
+    lower = ifelse(valid_ci(rr$ci[, 1], rr$ci[, 2]), rr$ci[, 1], NA_real_),
+    upper = ifelse(valid_ci(rr$ci[, 1], rr$ci[, 2]), rr$ci[, 2], NA_real_),
+    width = ifelse(valid_ci(rr$ci[, 1], rr$ci[, 2]),
+                   rr$ci[, 2] - rr$ci[, 1], NA_real_),
+    n = n, chi2 = cvh$chi2,
+    p_chisq = stats::pchisq(cvh$chi2, 1, lower.tail = FALSE),
+    p_fisher = tryCatch(stats::fisher.test(tab)$p.value,
+                        error = function(e) NA_real_),
+    scheme = scheme, row.names = NULL, stringsAsFactors = FALSE)
+}
+
+
+theme_pub <- function(base = 10.5) {
+  theme_bw(base_size = base) +
+    theme(
+      plot.title       = element_text(face = "bold", size = base + 2,
+                                      margin = margin(b = 3)),
+      plot.subtitle    = element_text(size = base - 1.2, colour = "grey30",
+                                      margin = margin(b = 8)),
+      plot.caption     = element_text(size = base - 2.5, colour = "grey45",
+                                      hjust = 0, margin = margin(t = 8)),
+      axis.title       = element_text(size = base - 0.5),
+      axis.text        = element_text(size = base - 1.5, colour = "grey20"),
+      panel.grid.major.y = element_line(colour = "grey90", linewidth = 0.3),
+      panel.grid.major.x = element_line(colour = "grey93", linewidth = 0.25),
+      panel.grid.minor = element_blank(),
+      panel.border     = element_rect(colour = "grey65", linewidth = 0.4),
+      strip.background = element_rect(fill = "grey95", colour = "grey65",
+                                      linewidth = 0.4),
+      strip.text       = element_text(size = base - 1.5, face = "bold",
+                                      colour = "grey15",
+                                      margin = margin(3, 3, 3, 3)),
+      legend.position  = "bottom",
+      legend.title     = element_blank(),
+      legend.key.size  = unit(0.9, "lines"),
+      legend.text      = element_text(size = base - 1.5),
+      legend.margin    = margin(t = -4),
+      plot.margin      = margin(10, 14, 8, 10)
+    )
+}
+V_pop_mn_strict <- function(p1, p2, pi) {
+  pbar <- pi * p1 + (1 - pi) * p2
+  ok <- pi > 0 & pi < 1 & pbar > 0 & pbar < 1
+  out <- ifelse(ok, abs(p1 - p2) * sqrt(pi * (1 - pi)) /
+                    sqrt(pbar * (1 - pbar)), NA_real_)
+  pmin(pmax(out, 0), 1)
+}
+multinomial_weights <- function(M, lcoef, q, tol = 1e-9) {
+  pos <- q > 0
+  lp <- lcoef + as.vector(M[, pos, drop = FALSE] %*% log(q[pos]))
+  if (any(!pos)) lp[rowSums(M[, !pos, drop = FALSE]) > 0] <- -Inf
+  w <- exp(lp)
+  if (!all(is.finite(w)) || abs(sum(w) - 1) > tol)
+    stop(sprintf("multinomial_weights: agirlik toplami %.12f (q = %s)",
+                 sum(w), paste(signif(q, 6), collapse = ", ")))
+  w
+}
+
+enumerate_tables_mn <- function(n) {
+  g <- expand.grid(a = 0:n, b = 0:n, c = 0:n, KEEP.OUT.ATTRS = FALSE)
+  g <- g[rowSums(g) <= n, , drop = FALSE]
+  g$d <- n - rowSums(g[, c("a", "b", "c")])
+  M4 <- as.matrix(g[, c("a", "b", "c", "d")])
+  lcoef <- lfactorial(n) - rowSums(lfactorial(M4))
+  list(M = M4, lcoef = lcoef, T = nrow(M4), n = n)
+}
+coverage_at_mn <- function(en, pi, p1, p2) {
+  v <- V_pop_mn_strict(p1, p2, pi)
+  if (!is.finite(v)) return(NULL)
+  q <- c(pi * p1, (1 - pi) * p2, pi * (1 - p1), (1 - pi) * (1 - p2))
+  w <- multinomial_weights(en$tabs$M, en$tabs$lcoef, q)
+  cov <- as.vector(crossprod(w, (en$Lo <= v) & (v <= en$Up)))
+  list(V = v, coverage = rowMeans(matrix(cov, nrow = en$M)))
+}
+scan_coverage_mn <- function(en, g_pi, g_p, inner_lo, inner_hi, v_nonnull,
+                             n_refine = 7L, n_regions = 4L) {
+  M <- en$M; LAY <- c("full", "interior", "nonnull")
+  P <- as.matrix(expand.grid(pi = g_pi, p1 = g_p, p2 = g_p,
+                             KEEP.OUT.ATTRS = FALSE))
+  ev <- function(PP) {
+    R <- foreach(t = seq_len(nrow(PP)), .combine = rbind,
+                 .errorhandling = "stop",
+                 .export = c("en", "M")) %dopar% {
+      r <- coverage_at_mn(en, PP[t, 1], PP[t, 2], PP[t, 3])
+      if (is.null(r)) rep(NA_real_, 4L + M)
+      else c(PP[t, 1], PP[t, 2], PP[t, 3], r$V, r$coverage)
+    }
+    if (is.null(dim(R))) R <- matrix(R, nrow = 1)
+    R[!is.na(R[, 4]), , drop = FALSE]
+  }
+  R <- ev(P)
+  best <- matrix(Inf, M, 3L); arg <- matrix(NA_real_, M, 9L)
+  absorb <- function(R) {
+    if (!nrow(R)) return(invisible(NULL))
+    ir <- R[, 1] >= inner_lo & R[, 1] <= inner_hi &
+          R[, 2] >= inner_lo & R[, 2] <= inner_hi &
+          R[, 3] >= inner_lo & R[, 3] <= inner_hi
+    msk <- list(rep(TRUE, nrow(R)), ir, ir & (R[, 4] >= v_nonnull))
+    for (k in seq_len(3L)) for (m in seq_len(M)) {
+      cv <- R[, 4L + m]; cv[!msk[[k]]] <- Inf
+      w <- which.min(cv)
+      if (length(w) && is.finite(cv[w]) && cv[w] < best[m, k]) {
+        best[m, k] <<- cv[w]
+        arg[m, 3L * k - 2L] <<- R[w, 1]; arg[m, 3L * k - 1L] <<- R[w, 2]
+        arg[m, 3L * k]      <<- R[w, 3]
+      }
+    }
+  }
+  absorb(R)
+  cand <- list()
+  ir <- R[, 1] >= inner_lo & R[, 1] <= inner_hi &
+        R[, 2] >= inner_lo & R[, 2] <= inner_hi &
+        R[, 3] >= inner_lo & R[, 3] <= inner_hi
+  msk <- list(rep(TRUE, nrow(R)), ir, ir & (R[, 4] >= v_nonnull))
+  for (k in seq_len(3L)) for (m in seq_len(M)) {
+    cv <- R[, 4L + m]; cv[!msk[[k]]] <- Inf
+    nf <- sum(is.finite(cv)); if (!nf) next
+    for (w in order(cv)[seq_len(min(n_regions, nf))])
+      cand[[length(cand) + 1L]] <- R[w, 1:3]
+  }
+  coords <- unique(round(do.call(rbind, cand), 12))
+  hpi <- if (length(g_pi) > 1L) max(diff(g_pi)) else 0.05
+  hp  <- if (length(g_p)  > 1L) max(diff(g_p))  else 0.05
+  PP <- do.call(rbind, lapply(seq_len(nrow(coords)), function(r) {
+    as.matrix(expand.grid(
+      pi = pmin(1, pmax(0, seq(coords[r, 1] - hpi, coords[r, 1] + hpi,
+                               length.out = n_refine))),
+      p1 = pmin(1, pmax(0, seq(coords[r, 2] - hp, coords[r, 2] + hp,
+                               length.out = n_refine))),
+      p2 = pmin(1, pmax(0, seq(coords[r, 3] - hp, coords[r, 3] + hp,
+                               length.out = n_refine))),
+      KEEP.OUT.ATTRS = FALSE))
+  }))
+  absorb(ev(unique(round(PP, 12))))
+
+  out <- data.frame(method = en$methods, stringsAsFactors = FALSE)
+  for (k in seq_len(3L)) {
+    out[[paste0("GridMin_", LAY[k])]] <- best[, k]
+    out[[paste0("argpi_", LAY[k])]]  <- arg[, 3L * k - 2L]
+    out[[paste0("argp1_", LAY[k])]]  <- arg[, 3L * k - 1L]
+    out[[paste0("argp2_", LAY[k])]]  <- arg[, 3L * k]
+  }
+  out
+}
+
+FUN_HASH <- tryCatch(code_fingerprint(), error = function(e) "NA")
+
+
+if (isTRUE(RUN_SIMULATION)) {
+.tm_bolum1_ana_simulasyon <- section_timer("bolum1_ana_simulasyon")
+
+
+if (isTRUE(CFG$SMOKE_TEST)) {
+  CFG$N_REP <- 300; CFG$N_BOOT <- 400; CFG$N_POST <- 1000
+  CFG$SENS_NS <- c(40); CFG$SENS_TARGET_VS <- c(0.00, 0.30)
+  CFG$SENS_P1S <- c(0.30)
+  CFG$NS <- c(40, 150); CFG$TARGET_VS <- c(0.00, 0.05, 0.30)
+  CFG$PI1S <- c(0.50); CFG$P1S <- c(0.30)
+  CFG$SCHEMES <- c("product-binomial", "multinomial")
+}
+
+say("\n=========================================================\n",
+    " Cramer's V - point and interval estimation simulation (", CFG$CODE_VERSION, ")\n",
+    " Baslangic : ", format(Sys.time()), "\n",
+    " Cikti     : ", normalizePath(OUT), "\n",
+    " Mod       : ", if (CFG$SMOKE_TEST) "SMOKE TEST" else "TAM CALISTIRMA", "\n",
+    "=========================================================\n\n")
+
+if (isTRUE(CFG$RUN_SELF_CHECK)) {
+  say("Self-check (hypergeometric shortcut vs literal index resampling):\n")
+  ok <- check_equivalence(B = 20000)
+  if (!isTRUE(ok))
+    stop("Self-check failed: inspect the sufficient-bootstrap implementation.")
+  say("  Result: within tolerance.\n\n")
+
+  say("Self-check (multinomial weights sum to one at zero-cell points):\n")
+  {
+    TBw <- enumerate_tables_mn(6L)
+    qs <- list(c(.25,.25,.25,.25), c(.5,0,0,.5), c(0,.5,.5,0),
+               c(.3,.2,0,.5), c(.99,0,0,.01), c(1,0,0,0))
+    for (q in qs) {
+      w <- multinomial_weights(TBw$M, TBw$lcoef, q)
+      say(sprintf("  q = (%s): toplam = %.12f | pozitif tablo = %d\n",
+                  paste(sprintf("%.2f", q), collapse = ", "), sum(w), sum(w > 0)))
+    }
+  }
+  say("\n")
+
+  say("Self-check (exact interval: coverage >= nominal by enumeration):\n")
+  ex_check <- function(n1, n2, level = 0.95, G = 41L) {
+    E <- exact_pb_table(n1, n2, level); pi1 <- n1 / (n1 + n2)
+    gr <- seq(0, 1, length.out = G); worst <- 2
+    for (p1 in gr) {
+      d1 <- stats::dbinom(0:n1, n1, p1)
+      for (p2 in gr) {
+        v <- V_pop_pb(p1, p2, pi1)
+        w <- tcrossprod(d1, stats::dbinom(0:n2, n2, p2))
+        worst <- min(worst, sum(w * ((E$Lo <= v) & (v <= E$Up))))
+      }
+    }
+    worst
+  }
+  for (dd in list(c(8L, 8L), c(10L, 10L), c(6L, 18L))) {
+    w <- ex_check(dd[1], dd[2])
+    say(sprintf("  (n1=%2d, n2=%2d): en dusuk kapsama = %.4f\n", dd[1], dd[2], w))
+    if (!(w >= 0.95 - 1e-9))
+      stop(sprintf("Exact interval self-check failed at (%d, %d): %.4f < 0.95",
+                   dd[1], dd[2], w))
+  }
+  for (tt in list(c(5L,5L,3L,7L), c(10L,0L,0L,10L), c(0L,20L,0L,0L),
+                  c(1L,1L,1L,1L), c(0L,0L,0L,12L), c(6L,0L,6L,0L))) {
+    ci <- ci_exact_mn(tt[1], tt[2], tt[3], tt[4])
+    if (!valid_ci(ci[1], ci[2]))
+      stop("Exact multinomial interval self-check failed: ",
+           paste(tt, collapse = ","), " -> ", paste(round(ci, 4), collapse = ", "))
+  }
+  for (tt in list(c(5L,5L,3L,7L), c(2L,9L,4L,1L), c(7L,3L,0L,6L))) {
+    a <- ci_exact_mn(tt[1], tt[2], tt[3], tt[4])
+    for (b in list(ci_exact_mn(tt[3], tt[4], tt[1], tt[2]),
+                   ci_exact_mn(tt[2], tt[1], tt[4], tt[3]))) { 
+      if (max(abs(a - b)) > 1e-9)
+        stop("Exact interval is not invariant under row/column swap: ",
+             paste(tt, collapse = ","))
+    }
+  }
+  for (tt in list(c(4L,4L,4L,4L), c(3L,6L,3L,6L), c(2L,8L,3L,12L))) {
+    ci <- ci_exact_mn(tt[1], tt[2], tt[3], tt[4])
+    if (!(ci[1] <= 1e-12)) stop("Exact interval misses V = 0 at independence: ",
+                                paste(tt, collapse = ","))
+  }
+  mn_check <- function(n, G = 11L, level = 0.95) {
+    TB <- enumerate_tables_mn(n)
+    CI <- t(vapply(seq_len(TB$T), function(i)
+      ci_exact_mn(TB$M[i,1], TB$M[i,2], TB$M[i,3], TB$M[i,4], level), numeric(2)))
+    lo <- CI[,1]; up <- CI[,2]
+    bad <- !valid_ci(lo, up); lo[bad] <- Inf; up[bad] <- -Inf
+    gr <- seq(0, 1, length.out = G); worst <- 2
+    for (pi in gr) for (p1 in gr) for (p2 in gr) {
+      v <- V_pop_mn_strict(p1, p2, pi); if (!is.finite(v)) next
+      q <- c(pi*p1, (1-pi)*p2, pi*(1-p1), (1-pi)*(1-p2))
+      w <- multinomial_weights(TB$M, TB$lcoef, q)
+      worst <- min(worst, sum(w * ((lo <= v) & (v <= up))))
+    }
+    worst
+  }
+  for (nn in c(8L, 10L)) {
+    w <- mn_check(nn)
+    say(sprintf("  multinom n = %2d: en dusuk kapsama = %.4f\n", nn, w))
+    if (!(w >= 0.95 - 1e-9))
+      stop(sprintf("Exact multinomial self-check failed at n = %d: %.4f < 0.95",
+                   nn, w))
+  }
+  say("  Result: coverage >= nominal verified by enumeration on the designs",
+      " tested above (not a proof for all n).\n\n")
+}
+
+grid <- expand.grid(n = CFG$NS, target_V = CFG$TARGET_VS, pi1 = CFG$PI1S,
+                    p1 = CFG$P1S, scheme = CFG$SCHEMES,
+                    KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE)
+grid$pi1_nom <- grid$pi1
+grid$n1 <- floor(grid$n * grid$pi1_nom); grid$n2 <- grid$n - grid$n1
+grid$pi1 <- grid$n1 / grid$n
+grid$p2 <- mapply(solve_p2, grid$target_V, grid$p1, grid$pi1)
+grid$skip_reason <- ifelse(
+  is.na(grid$p2), "target V is unattainable with this p1/pi1",
+  ifelse(pmin(grid$n1, grid$n2) < CFG$MIN_GROUP_N,
+         sprintf("group size < %d", CFG$MIN_GROUP_N), NA_character_))
+skipped <- grid[!is.na(grid$skip_reason), ]
+grid <- grid[is.na(grid$skip_reason), ]; grid$skip_reason <- NULL
+grid$true_V <- mapply(function(p1, p2, pi1) V_pop_pb(p1, p2, pi1),
+                      grid$p1, grid$p2, grid$pi1)
+
+RNGkind("L'Ecuyer-CMRG", "Inversion", "Rejection"); set.seed(CFG$MASTER_SEED)
+grid$seed <- sample.int(.Machine$integer.max, nrow(grid))
+grid <- grid[order(-grid$n), ]; rownames(grid) <- NULL
+grid$sid <- seq_len(nrow(grid))
+
+say(sprintf("Scenarios        : %d\n", nrow(grid)))
+if (nrow(skipped)) {
+  say(sprintf("Skipped scenarios: %d\n", nrow(skipped)))
+  tb <- table(skipped$skip_reason)
+  for (k in names(tb)) say(sprintf("  - %s : %d\n", k, tb[[k]]))
+  write.csv(skipped, pth("design_skipped.csv"), row.names = FALSE)
+}
+say(sprintf("R / B / posterior: %d / %d / %d\n", CFG$N_REP, CFG$N_BOOT, CFG$N_POST))
+say(sprintf("Cores            : %d\n", CFG$N_CORES))
+say(sprintf("Coverage MCSE    : %.4f (at nominal 0.95)\n\n",
+            sqrt(0.95 * 0.05 / CFG$N_REP)))
+write.csv(grid, pth("design_grid.csv"), row.names = FALSE)
+
+design_fp <- function(g) paste(CFG$CODE_VERSION, FUN_HASH,
+  CFG$N_REP, CFG$N_BOOT, CFG$N_POST,
+  CFG$DEGENERATE_RULE, CFG$CONF_LEVEL, g$scheme, g$n, g$target_V, g$pi1,
+  g$p1, round(g$p2, 12), g$seed, sep = "|")
+PRG <- file.path(DIRS$chk, "ilerleme")
+if (isTRUE(CFG$SHOW_PROGRESS)) {
+  if (dir.exists(PRG)) unlink(PRG, recursive = TRUE)
+  dir.create(PRG, recursive = TRUE)
+}
+
+CHK <- file.path(DIRS$chk, "ana")
+if (isTRUE(CFG$FRESH_START) && dir.exists(CHK)) unlink(CHK, recursive = TRUE)
+if (!dir.exists(CHK)) dir.create(CHK, recursive = TRUE)
+chk_file <- function(sid) file.path(CHK, sprintf("sc_%05d.rds", sid))
+
+chk_read <- function(sid, fp) {
+  f <- chk_file(sid)
+  if (!file.exists(f)) return(NULL)
+  obj <- tryCatch(readRDS(f), error = function(e) NULL)
+  if (is.null(obj) || !is.list(obj) || is.null(obj$fp) || obj$fp != fp) {
+    try(file.remove(f), silent = TRUE); return(NULL)
+  }
+  obj
+}
+
+fps  <- vapply(seq_len(nrow(grid)), function(i) design_fp(grid[i, ]), character(1))
+done <- vapply(seq_len(nrow(grid)),
+               function(i) !is.null(chk_read(grid$sid[i], fps[i])), logical(1))
+todo <- which(!done)
+CHECKPOINTS_REUSED <- CHECKPOINTS_REUSED + sum(done)
+say(sprintf("Completed: %d | to do: %d\n", sum(done), length(todo)))
+
+if (length(todo)) {
+  cl <- NULL
+  if (CFG$N_CORES > 1L) {
+    cl <- makeCluster(CFG$N_CORES); registerDoParallel(cl)
+    export_to_workers(cl)
+  } else registerDoSEQ()
+
+  batch_size <- max(1L, CFG$N_CORES)
+  batches <- split(todo, ceiling(seq_along(todo) / batch_size))
+  t0 <- Sys.time()
+  fmt <- function(s) sprintf("%02d:%02d:%02d", s %/% 3600,
+                             (s %% 3600) %/% 60, round(s %% 60))
+
+  n_done <- sum(done)
+  seq_mode <- (CFG$N_CORES <= 1L)
+
+  for (bi in seq_along(batches)) {
+    idx <- batches[[bi]]
+
+    if (seq_mode) {
+      got <- vector("list", length(idx))
+      for (kk in seq_along(idx)) {
+        i <- idx[kk]; g <- grid[i, ]
+        pg <- if (isTRUE(CFG$SHOW_PROGRESS))
+          make_progress(dir = PRG, job_id = which(todo == i), n_jobs = length(todo),
+                        label = sprintf("n=%d V=%.2f p1=%.2f %s", g$n, g$target_V,
+                                        g$p1, substr(g$scheme, 1, 4)),
+                        to_console = TRUE, every_pct = CFG$PROGRESS_EVERY_PCT) else NULL
+        got[[kk]] <- tryCatch({
+          r <- run_one_scenario(n = g$n, target_V = g$target_V, pi1 = g$pi1,
+                                scheme = g$scheme, R = CFG$N_REP, B = CFG$N_BOOT,
+                                n_post = CFG$N_POST, level = CFG$CONF_LEVEL,
+                                rule = CFG$DEGENERATE_RULE, seed = g$seed,
+                                p1 = g$p1, progress = pg)
+          list(sid = g$sid, ci = r$ci, pe = r$pe, gain = r$gain)
+        }, error = function(e) e)
+      }
+    } else {
+      got <- foreach(i = idx, .errorhandling = "pass") %dopar% {
+        g <- grid[i, ]
+        pg <- if (isTRUE(CFG$SHOW_PROGRESS))
+          make_progress(dir = PRG, job_id = which(todo == i), n_jobs = length(todo),
+                        label = sprintf("n=%d V=%.2f p1=%.2f %s", g$n, g$target_V,
+                                        g$p1, substr(g$scheme, 1, 4)),
+                        to_console = FALSE,
+                        every_pct = CFG$PROGRESS_EVERY_PCT) else NULL
+        r <- run_one_scenario(n = g$n, target_V = g$target_V, pi1 = g$pi1,
+                              scheme = g$scheme, R = CFG$N_REP, B = CFG$N_BOOT,
+                              n_post = CFG$N_POST, level = CFG$CONF_LEVEL,
+                              rule = CFG$DEGENERATE_RULE, seed = g$seed,
+                              p1 = g$p1, progress = pg)
+        list(sid = g$sid, ci = r$ci, pe = r$pe, gain = r$gain)
+      }
+    }
+
+    for (k in seq_along(got)) {
+      o <- got[[k]]
+      if (inherits(o, "error")) {
+        say("\n!! Error (scenario ", idx[k], "): ", conditionMessage(o), "\n"); next }
+      saveRDS(list(fp = fps[idx[k]], ci = o$ci, pe = o$pe,
+                     gain = o$gain), chk_file(o$sid))
+      n_done <- n_done + 1L
+    }
+
+    if (isTRUE(CFG$SHOW_PROGRESS)) {
+      progress_line(PRG, n_done, nrow(grid), t0, phase = "SIMULASYON")
+    } else {
+      el <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+      say(sprintf("\r  %s %5.1f%%  elapsed %s  remaining ~%s   ",
+                  bar(bi / length(batches)), 100 * bi / length(batches),
+                  fmt(el), fmt(el / bi * (length(batches) - bi))))
+    }
+
+    el <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+    if (el / 60 > CFG$MAX_MINUTES) {
+      say("\n  Time budget reached; remaining scenarios will run next time.\n")
+      break
+    }
+  }
+  if (isTRUE(CFG$SHOW_PROGRESS)) cat("\n")
+  say("\n")
+  if (!is.null(cl)) { stopCluster(cl); cl <- NULL }
+}
+
+loaded <- lapply(seq_len(nrow(grid)), function(i) chk_read(grid$sid[i], fps[i]))
+ok <- !vapply(loaded, is.null, logical(1))
+say(sprintf("\nCollection: %d / %d scenarios present.\n", sum(ok), nrow(grid)))
+
+if (!all(ok)) {
+  say("!! MISSING SCENARIOS - tables and figures will NOT be produced.\n",
+      "   Re-run the script; it will resume where it stopped.\n",
+      "   Missing scenario IDs: ",
+      paste(utils::head(grid$sid[!ok], 30), collapse = ", "),
+      if (sum(!ok) > 30) " ..." else "", "\n\n")
+} else {
+
+res <- do.call(rbind, lapply(loaded, `[[`, "ci"))
+pe  <- do.call(rbind, lapply(loaded, `[[`, "pe"))
+gn  <- do.call(rbind, lapply(loaded, `[[`, "gain"))
+
+stopifnot(all(res$R == CFG$N_REP), all(res$B == CFG$N_BOOT))
+stopifnot(nrow(res) == nrow(grid) * length(METHOD_LEVELS))
+stopifnot(all(res$coverage_uncond >= 0), all(res$coverage_uncond <= 1))
+stopifnot(all(is.na(res$coverage) | (res$coverage >= 0 & res$coverage <= 1)))
+stopifnot(all(is.finite(pe$mse)))
+say("Validation: replication counts, row counts and value ranges OK.\n\n")
+
+lbl <- function(d) {
+  d$balance <- factor(sprintf("%d/%d", round(100 * d$pi1), round(100 * (1 - d$pi1))))
+  d$prev <- factor(sprintf("p1 = %.2f", d$p1)); d
+}
+res <- lbl(res); pe <- lbl(pe); gn <- lbl(gn)
+res$method <- factor(as.character(res$method), levels = METHOD_LEVELS)
+pe$estimator <- factor(pe$estimator, levels = c(PE_LEVELS, "LEGACY_Conventional",
+                                                "LEGACY_Sufficient"))
+write.csv(res, pth("results_intervals.csv"), row.names = FALSE)
+write.csv(pe,  pth("results_point.csv"), row.names = FALSE)
+if (isTRUE(CFG$SAVE_RDS))
+  saveRDS(list(config = CFG, grid = grid, skipped = skipped, intervals = res,
+               point = pe, gain = gn, session = utils::sessionInfo()), pth_raw("results_all.rds"))
+
+key <- c("scheme", "n", "target_V", "true_V", "pi1", "p1")
+
+mean_na <- function(x) mean(x, na.rm = TRUE)
+
+P1 <- do.call(rbind, lapply(split(pe, list(pe$scheme, pe$estimator), drop = TRUE),
+  function(d) data.frame(scheme = d$scheme[1], estimator = d$estimator[1],
+    n_scen = nrow(d), mean_bias = mean_na(d$bias),
+    mean_abs_bias = mean_na(abs(d$bias)), mean_variance = mean_na(d$variance),
+    mean_mse = mean_na(d$mse), median_mse = stats::median(d$mse, na.rm = TRUE),
+    row.names = NULL)))
+P1 <- P1[order(P1$scheme, P1$mean_mse), ]
+write.csv(P1, pth("P1_estimator_summary.csv"), row.names = FALSE)
+
+P2 <- gn[order(gn$scheme, gn$p1, gn$pi1, gn$target_V, gn$n), ]
+write.csv(P2, pth("P2_legacy_vs_correct_MSE.csv"), row.names = FALSE)
+
+P3 <- stats::reshape(pe[, c(key, "estimator", "mse")], idvar = key,
+                     timevar = "estimator", direction = "wide")
+names(P3) <- sub("mse\\.", "", names(P3))
+P3 <- P3[order(P3$scheme, P3$p1, P3$pi1, P3$target_V, P3$n), ]
+write.csv(P3, pth("P3_mse_wide.csv"), row.names = FALSE)
+
+boots <- c("BootMean_Conventional", "BootMean_Sufficient", "BootMean_FixedM",
+           "BootMean_Subsample63", "BootMean_Parametric",
+           "BiasCorrected_Conventional")
+cands <- c("PlugIn_Vhat", "Bergsma2013", boots)
+cands <- intersect(cands, names(P3))
+M <- as.matrix(P3[, cands, drop = FALSE])
+P4 <- data.frame(estimator = cands,
+  n_best = as.integer(table(factor(cands[apply(M, 1, which.min)],
+                                   levels = cands))),
+  n_scen = nrow(M),
+  beats_plugin = as.integer(colSums(M < M[, "PlugIn_Vhat"])),
+  beats_bergsma = as.integer(colSums(M < M[, "Bergsma2013"])),
+  mean_mse = colMeans(M), row.names = NULL)
+P4 <- P4[order(-P4$n_best), ]
+write.csv(P4, pth("P4_scenario_win_counts.csv"), row.names = FALSE)
+
+res_pos  <- res[res$target_V > 0, ]
+res_zero <- res[res$target_V == 0, ]
+band_out <- function(x) sum(x < CFG$BAND_LO | x > CFG$BAND_HI)
+
+T1 <- do.call(rbind, lapply(
+  split(res_pos, list(res_pos$scheme, res_pos$method), drop = TRUE),
+  function(d) data.frame(scheme = d$scheme[1], method = d$method[1],
+    n_scen = nrow(d),
+    covu_min = safe_min(d$coverage_uncond),
+    covu_median = safe_med(d$coverage_uncond),
+    covu_max = safe_max(d$coverage_uncond),
+    covu_q25 = safe_q(d$coverage_uncond, .25),
+    covu_q75 = safe_q(d$coverage_uncond, .75),
+    covu_mean_abs_dev = safe_mean(abs(d$coverage_uncond - CFG$CONF_LEVEL)),
+    covu_n_below_band = sum(d$coverage_uncond < CFG$BAND_LO, na.rm = TRUE),
+    covu_n_above_band = sum(d$coverage_uncond > CFG$BAND_HI, na.rm = TRUE),
+    covu_n_outside_band = sum(d$coverage_uncond < CFG$BAND_LO |
+                              d$coverage_uncond > CFG$BAND_HI, na.rm = TRUE),
+    cov_min = safe_min(d$coverage),
+    cov_q25 = safe_q(d$coverage, .25),
+    cov_median = safe_med(d$coverage),
+    cov_q75 = safe_q(d$coverage, .75),
+    cov_max = safe_max(d$coverage),
+    n_below_band = sum(d$coverage < CFG$BAND_LO),
+    n_above_band = sum(d$coverage > CFG$BAND_HI),
+    n_outside_band = band_out(d$coverage),
+    mean_abs_dev = safe_mean(abs(d$coverage - CFG$CONF_LEVEL)),
+    width_mean = safe_mean(d$width_mean),
+    miss_low_mean = safe_mean(d$miss_low),
+    miss_high_mean = safe_mean(d$miss_high),
+    computable_min = safe_min(d$prop_computable),
+    row.names = NULL)))
+T1 <- T1[order(T1$scheme, T1$covu_mean_abs_dev), ]
+write.csv(T1, pth("T1_method_summary.csv"), row.names = FALSE)
+
+wide <- function(v, f) {
+  w <- stats::reshape(res[, c(key, "method", v)], idvar = key,
+                      timevar = "method", direction = "wide")
+  names(w) <- sub(paste0(v, "\\."), "", names(w))
+  w <- w[order(w$scheme, w$p1, w$pi1, w$target_V, w$n), ]
+  write.csv(w, f, row.names = FALSE); w
+}
+T2 <- wide("coverage_uncond", pth("T2_coverage_wide.csv"))
+invisible(wide("coverage",    pth("T2b_coverage_conditional_wide.csv")))
+T3 <- wide("width_mean", pth("T3_width_wide.csv"))
+T4 <- wide("cov_uncond_mcse", pth("T4_coverage_mcse_wide.csv"))
+invisible(wide("cov_mcse",    pth("T4b_coverage_mcse_conditional_wide.csv")))
+
+T5 <- unique(res[, c(key, "haldane_rate_boot", "degenerate_rate_obs", "sd_Vhat")])
+T5 <- T5[order(T5$scheme, T5$p1, T5$pi1, T5$target_V, T5$n), ]
+write.csv(T5, pth("T5_degenerate_rates.csv"), row.names = FALSE)
+
+if (nrow(res_zero)) {
+  T6 <- res_zero[, c(key, "method", "prop_include_zero", "width_mean",
+                     "upper_mean", "coverage", "prop_computable")]
+  T6$n_computable <- round(T6$prop_computable * CFG$N_REP)
+  T6$false_positive <- 1 - T6$prop_include_zero
+  T6$fp_mcse <- sqrt(T6$false_positive * (1 - T6$false_positive) /
+                       pmax(T6$n_computable, 1))
+  names(T6)[names(T6) == "coverage"] <- "coverage_knife_edge"
+  write.csv(T6[order(T6$scheme, T6$p1, T6$pi1, T6$n, T6$method), ],
+            pth("T6_boundary_V0.csv"), row.names = FALSE)
+  T6s <- aggregate(cbind(prop_include_zero, false_positive, upper_mean,
+                         prop_computable) ~ scheme + method, T6, mean)
+  T6s <- T6s[order(T6s$scheme, T6s$false_positive), ]
+  write.csv(T6s, pth("T6b_boundary_V0_summary.csv"), row.names = FALSE)
+}
+
+T7 <- data.frame(n = sort(unique(c(grid$n, grid$n1, grid$n2))))
+T7 <- T7[T7$n >= 2, , drop = FALSE]
+T7$E_nu_over_n   <- vapply(T7$n, function(x) make_nu(x)$mean / x, numeric(1))
+T7$variance_ratio <- vapply(T7$n, function(x) make_nu(x)$ratio, numeric(1))
+T7$rescale_c     <- vapply(T7$n, function(x) make_nu(x)$c, numeric(1))
+write.csv(T7, pth("T7_sufficient_bootstrap_constants.csv"), row.names = FALSE)
+
+if (requireNamespace("writexl", quietly = TRUE)) {
+  sh <- list(P1_estimators = P1, P2_legacy_vs_correct = P2, P3_mse_wide = P3,
+             P4_win_counts = P4,
+             T1_methods = T1, T2_coverage = T2, T3_width = T3, T4_cov_MCSE = T4,
+             T5_degenerate = T5, T7_suff_constants = T7, design = grid)
+  if (nrow(skipped)) sh$skipped <- skipped
+  if (exists("T6"))  sh$T6_boundary <- T6
+  if (exists("T6s")) sh$T6b_boundary_sum <- T6s
+  writexl::write_xlsx(sh, pth("tables_all.xlsx"))
+}
+{
+  r3 <- function(x) formatC(round(x, 3), format = "f", digits = 3)
+  r4 <- function(x) formatC(round(x, 4), format = "f", digits = 4)
+
+  ya <- T1[order(T1$scheme, T1$covu_mean_abs_dev), ]
+  YA <- data.frame(
+    `Scheme`        = ya$scheme,
+    `Construction`      = ya$method,
+    `Min`         = r3(ya$covu_min),
+    `Median`     = r3(ya$covu_median),
+    `Max`        = r3(ya$covu_max),
+    `Below band`   = ya$covu_n_below_band,
+    `Above band`   = ya$covu_n_above_band,
+    `Outside band`   = ya$covu_n_outside_band,
+    `MAD` = r4(ya$covu_mean_abs_dev),
+    `Mean width`= r3(ya$width_mean),
+    check.names = FALSE)
+  write.csv(YA, pth("YAYIN_A_aralik_yontemleri.csv"), row.names = FALSE)
+
+  yb <- P1[order(P1$scheme, P1$mean_mse), ]
+  YB <- data.frame(
+    `Scheme`        = yb$scheme,
+    `Estimator`= yb$estimator,
+    `Bias`       = r4(yb$mean_bias),
+    `Variance`     = r4(yb$mean_variance),
+    `MSE`         = r4(yb$mean_mse),
+    `Median MSE` = r4(yb$median_mse),
+    check.names = FALSE)
+  write.csv(YB, pth("YAYIN_B_nokta_tahminciler.csv"), row.names = FALSE)
+  say("Publication-ready tables saved (YAYIN_A, YAYIN_B).\n")
+}
+
+say("Tables saved (P1-P3, T1-T7).\n")
+
+fig_h <- function(n_rows, per_row = 2.1, base = 2.6)
+  max(4.5, base + per_row * max(1, n_rows))
+
+save_fig <- function(p, name, w = CFG$FIG_WIDTH, h = CFG$FIG_HEIGHT) {
+  ggsave(pth(name, ".png"), p, width = w, height = h, dpi = CFG$FIG_DPI,
+         limitsize = FALSE, bg = "white")
+  if (isTRUE(CFG$SAVE_PDF)) ggsave(pth(name, ".pdf"), p, width = w, height = h,
+                                   limitsize = FALSE)
+  say("Saved: ", basename(pth(name, ".png")), "\n")
+}
+theme_pub <- function(base = 10.5) {
+  theme_bw(base_size = base) +
+    theme(
+      plot.title       = element_text(face = "bold", size = base + 2,
+                                      margin = margin(b = 3)),
+      plot.subtitle    = element_text(size = base - 1.2, colour = "grey30",
+                                      margin = margin(b = 8)),
+      plot.caption     = element_text(size = base - 2.5, colour = "grey45",
+                                      hjust = 0, margin = margin(t = 8)),
+      axis.title       = element_text(size = base - 0.5),
+      axis.text        = element_text(size = base - 1.5, colour = "grey20"),
+      panel.grid.major.y = element_line(colour = "grey90", linewidth = 0.3),
+      panel.grid.major.x = element_line(colour = "grey93", linewidth = 0.25),
+      panel.grid.minor = element_blank(),
+      panel.border     = element_rect(colour = "grey65", linewidth = 0.4),
+      strip.background = element_rect(fill = "grey95", colour = "grey65",
+                                      linewidth = 0.4),
+      strip.text       = element_text(size = base - 1.5, face = "bold",
+                                      colour = "grey15",
+                                      margin = margin(3, 3, 3, 3)),
+      legend.position  = "bottom",
+      legend.title     = element_blank(),
+      legend.key.size  = unit(0.9, "lines"),
+      legend.text      = element_text(size = base - 1.5),
+      legend.margin    = margin(t = -4),
+      plot.margin      = margin(10, 14, 8, 10)
+    )
+}
+thm <- theme_pub()
+
+pal <- c(
+  "NCP-2sided"               = "#D55E00",
+  "NCP-2sided-df"            = "#E69F71",
+  "NCP-1sided-adj"           = "#8C3800",
+  "Fisher-z-n3"              = "#E69F00",
+  "Fisher-z-n1"              = "#F0C868",
+  "Wald-delta"               = "#8B6914",
+  "Boot-percentile"          = "#0072B2",
+  "Boot-BC"                  = "#56B4E9",
+  "Boot-BCa"                 = "#8FD3F4",
+  "Boot-t"                   = "#004C78",
+  "Bayes-Jeffreys"           = "#009E73",
+  "Bayes-uniform"            = "#66C2A5",
+  "Bayes-Jeffreys-HPD"       = "#00664A",
+  "Bayes-Jeffreys-HPD-naive" = "#A6DBC8",
+  "Suff-percentile"          = "#7F7F7F",
+  "Suff-rescaled"            = "#CC79A7",
+  "Exact-CP-Projection"      = "#000000")
+
+shp <- c(
+  "NCP-2sided" = 16, "NCP-2sided-df" = 1,  "NCP-1sided-adj" = 10,
+  "Fisher-z-n3" = 17, "Fisher-z-n1" = 2,   "Wald-delta" = 6,
+  "Boot-percentile" = 15, "Boot-BC" = 0,   "Boot-BCa" = 7, "Boot-t" = 12,
+  "Bayes-Jeffreys" = 18, "Bayes-uniform" = 5,
+  "Bayes-Jeffreys-HPD" = 9, "Bayes-Jeffreys-HPD-naive" = 4,
+  "Suff-percentile" = 3, "Suff-rescaled" = 8,
+  "Exact-CP-Projection" = 13)
+
+epal <- c("PlugIn_Vhat" = "#0072B2", "Bergsma2013" = "#D55E00",
+  "BootMean_Conventional" = "#009E73", "BootMean_Sufficient" = "#7F7F7F",
+  "BootMean_FixedM" = "#E69F00", "BootMean_Subsample63" = "#CC79A7",
+  "BootMean_Parametric" = "#8B6914", "BiasCorrected_Conventional" = "#56B4E9")
+
+lab_V <- function(x) sprintf("V = %.2f", as.numeric(as.character(x)))
+pm   <- intersect(CFG$PLOT_METHODS, levels(res$method))
+pest <- intersect(CFG$PLOT_ESTIMATORS, levels(pe$estimator))
+nbrk <- sort(unique(grid$n))
+
+gk <- c("scheme", "n", "target_V", "true_V", "pi1", "p1")
+g1 <- rbind(data.frame(P2[, gk], metric = "Legacy measure", gain = P2$gain_legacy_pct),
+            data.frame(P2[, gk], metric = "Correct measure", gain = P2$gain_correct_pct))
+g1$metric <- factor(g1$metric, levels = c("Legacy measure", "Correct measure"))
+g1$prev <- factor(sprintf("p1 = %.2f", g1$p1))
+g1$balance <- factor(sprintf("%d/%d", round(100 * g1$pi1), round(100 * (1 - g1$pi1))))
+p <- ggplot(g1[g1$target_V > 0, ], aes(x = n, y = gain, colour = metric, group = metric)) +
+  geom_hline(yintercept = 0, linewidth = .45, colour = "grey25") +
+  geom_line(linewidth = .65) +
+  geom_point(aes(shape = metric), size = 1.9, stroke = .6) +
+  scale_shape_manual(values = c(16, 17)) +
+  scale_x_log10(breaks = nbrk) +
+  scale_colour_manual(values = c("Legacy measure" = "#D62728",
+                                "Correct measure" = "#1F77B4")) +
+  facet_grid(scheme + prev ~ target_V + balance, labeller = labeller(target_V = lab_V)) +
+  labs(title = "The apparent MSE advantage of the sufficient bootstrap depends on the performance measure",
+       subtitle = paste0("Vertical axis: 100*(MSE_Conv - MSE_Suff)/MSE_Conv. ",
+                         "Above the zero line favours the sufficient bootstrap."),
+       x = "sample size n (log scale)", y = "reduction in mean squared error (%)",
+       caption = paste0("The legacy measure includes the WITHIN-replication bootstrap variance ",
+                        "and structurally rewards the sufficient bootstrap; ",
+                        "the correct measure is the Monte ",
+                        "Carlo MSE of the estimator.")) + thm
+save_fig(p, "FP1_legacy_vs_correct_gain",
+         h = fig_h(length(unique(paste(g1$scheme, g1$prev)))))
+
+d <- pe[pe$estimator %in% pest & pe$target_V > 0, ]; d$estimator <- droplevels(d$estimator)
+p <- ggplot(d, aes(x = n, y = mse, colour = estimator, group = estimator)) +
+  geom_line(linewidth = .55, alpha = .85) +
+  geom_point(aes(shape = estimator), size = 1.7, stroke = .6) +
+  scale_shape_manual(values = c(16, 17, 15, 3, 18)) +
+  scale_x_log10(breaks = nbrk) + scale_y_log10() +
+  scale_colour_manual(values = epal) +
+  facet_grid(scheme + prev ~ target_V + balance, labeller = labeller(target_V = lab_V)) +
+  labs(title = "Point estimation: Monte Carlo mean squared error",
+       x = "n (log scale)", y = "mean squared error (log scale)") + thm
+save_fig(p, "FP2_point_mse",
+         h = fig_h(length(unique(paste(d$scheme, d$prev)))))
+
+p <- ggplot(P1, aes(x = reorder(estimator, -mean_mse), y = mean_mse, fill = scheme)) +
+  geom_col(position = position_dodge(width = .8), width = .7) + coord_flip() +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Mean squared error of the point estimators, all scenarios",
+       subtitle = "LEGACY_* rows are the values produced by the legacy performance measure.",
+       x = NULL, y = "mean squared error") + thm
+save_fig(p, "FP3_estimator_ranking", w = 11, h = 6)
+
+for (sch in unique(res$scheme)) {
+  d <- res_pos[res_pos$scheme == sch & res_pos$method %in% pm, ]
+  d$method <- droplevels(d$method)
+  p <- ggplot(d, aes(x = n, y = coverage_uncond, colour = method,
+                     group = method)) +
+    annotate("rect", xmin = min(d$n) * .85, xmax = max(d$n) * 1.18,
+             ymin = CFG$BAND_LO, ymax = CFG$BAND_HI, fill = "grey85", alpha = .55) +
+    geom_hline(yintercept = CFG$CONF_LEVEL, linetype = 2, linewidth = .35) +
+    geom_line(linewidth = .55, alpha = .85) +
+    geom_errorbar(aes(ymin = coverage_uncond - 1.96 * cov_uncond_mcse,
+                      ymax = coverage_uncond + 1.96 * cov_uncond_mcse),
+                  width = 0, linewidth = .3, alpha = .55) +
+    geom_point(aes(shape = method), size = 1.7, stroke = .6) +
+    scale_x_log10(breaks = sort(unique(d$n))) +
+    scale_y_continuous(breaks = seq(0.5, 1, 0.1)) +
+    scale_colour_manual(values = pal) + scale_shape_manual(values = shp) +
+    facet_grid(prev + balance ~ target_V, labeller = labeller(target_V = lab_V)) +
+    labs(title = sprintf("Coverage of the 95%% intervals, %s sampling", sch),
+         subtitle = paste0("Scenarios with V > 0 only. Grey band: Bradley (1978) liberal ",
+                           "criterion; bars are +/-1.96 MCSE."),
+         x = "sample size n (log scale)", y = "coverage probability",
+         caption = paste0("Rows: baseline event probability (p1) and marginal ",
+                          "balance. Columns: true V. R = ", CFG$N_REP,
+                          " replications; coverage MCSE ~",
+                          sprintf("%.4f", sqrt(.95 * .05 / CFG$N_REP)), ".")) +
+    thm
+  nrow_f <- length(unique(paste(d$prev, d$balance)))
+  save_fig(p, paste0("F1_coverage_", gsub("[^A-Za-z]", "", sch)),
+           h = fig_h(nrow_f))
+
+  p <- ggplot(d, aes(x = n, y = width_mean, colour = method, group = method)) +
+    geom_line(linewidth = .55, alpha = .85) +
+    geom_point(aes(shape = method), size = 1.7, stroke = .6) +
+    scale_shape_manual(values = shp) +
+    scale_x_log10(breaks = sort(unique(d$n))) + scale_y_log10() +
+    scale_colour_manual(values = pal) +
+    facet_grid(prev + balance ~ target_V, labeller = labeller(target_V = lab_V)) +
+    labs(title = sprintf("Mean width of the 95%% intervals, %s sampling", sch),
+         x = "n (log scale)", y = "interval width (log scale)") + thm
+  save_fig(p, paste0("F2_width_", gsub("[^A-Za-z]", "", sch)),
+           h = fig_h(length(unique(paste(d$prev, d$balance)))))
+}
+
+p <- ggplot(res_pos, aes(x = width_mean, y = coverage_uncond,
+                         colour = method)) +
+  annotate("rect", xmin = min(res_pos$width_mean) * .85,
+           xmax = max(res_pos$width_mean) * 1.18, ymin = CFG$BAND_LO,
+           ymax = CFG$BAND_HI, fill = "grey85", alpha = .55) +
+  geom_hline(yintercept = CFG$CONF_LEVEL, linetype = 2, linewidth = .35) +
+  geom_point(aes(shape = method), alpha = .7, size = 1.5, stroke = .5) +
+  scale_x_log10() + scale_colour_manual(values = pal) +
+  scale_shape_manual(values = shp) + facet_wrap(~ scheme, ncol = 2) +
+  labs(title = sprintf("Coverage against width (V > 0, %d constructions)",
+                       length(levels(res_pos$method))),
+       x = "mean interval width (log scale)", y = "coverage probability",
+       caption = paste0("Ideal position is UPPER LEFT: well calibrated and narrow. ",
+                        "Grey band: Bradley (1978) liberal criterion (0.925-0.975).")) +
+  thm +
+  guides(colour = guide_legend(nrow = 2, override.aes = list(size = 3)))
+save_fig(p, "F3_coverage_width_tradeoff", h = 7)
+
+ml <- rbind(data.frame(res_pos[, c("scheme", "method")],
+                       side = "lower endpoint too high", value = res_pos$miss_low),
+            data.frame(res_pos[, c("scheme", "method")],
+                       side = "upper endpoint too low", value = -res_pos$miss_high))
+agg <- aggregate(value ~ method + side + scheme, ml, mean)
+p <- ggplot(agg, aes(x = reorder(method, value), y = value, fill = side)) +
+  geom_col(width = .7) + geom_hline(yintercept = 0, linewidth = .3) +
+  geom_hline(yintercept = c(-1, 1) * (1 - CFG$CONF_LEVEL) / 2, linetype = 3) +
+  coord_flip() + facet_wrap(~ scheme, ncol = 2) +
+  scale_fill_manual(values = c("lower endpoint too high" = "#D95F02",
+                               "upper endpoint too low" = "#1B9E77")) +
+  labs(title = "Direction of non-coverage (mean over V > 0)",
+       x = NULL, y = "one-sided miss rate") + thm
+save_fig(p, "F4_miss_direction", h = 6)
+
+p <- ggplot(T1, aes(x = reorder(method, -covu_mean_abs_dev), y = covu_mean_abs_dev,
+                    fill = scheme)) +
+  geom_col(position = position_dodge(width = .8), width = .7) + coord_flip() +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Calibration ranking of the interval constructions",
+       subtitle = "mean |coverage - 0.95| (smaller is better), V > 0",
+       x = NULL, y = "mean absolute deviation") + thm
+save_fig(p, "F5_method_ranking", w = 11, h = 6)
+
+if (nrow(res_zero)) {
+  p <- ggplot(res_zero, aes(x = factor(n), y = prop_include_zero, fill = method)) +
+    geom_col(position = position_dodge(width = .85), width = .8) +
+    geom_hline(yintercept = CFG$CONF_LEVEL, linetype = 2, linewidth = .4) +
+    scale_fill_manual(values = pal) + facet_grid(prev + balance ~ scheme) +
+    coord_cartesian(ylim = c(0, 1)) +
+    labs(title = "Behaviour at exact independence (true V = 0)",
+         subtitle = paste0("Measure = proportion of intervals NOT excluding independence; ",
+                           "a valid 95% interval attains >= 0.95 (dashed line). ",
+                           "In this condition the coverage criterion is uninformative."),
+         x = "n", y = "proportion not excluding independence") +
+    thm + guides(fill = guide_legend(nrow = 2))
+  save_fig(p, "F7_boundary_V0",
+           h = fig_h(length(unique(paste(res_zero$prev, res_zero$balance)))))
+}
+
+if (isTRUE(CFG$SENS_RUN)) {
+  .tm_bolum1b_haldane <- section_timer("bolum1b_haldane_duyarlilik")
+  sg <- expand.grid(n = CFG$SENS_NS, target_V = CFG$SENS_TARGET_VS,
+                    pi1 = CFG$SENS_PI1S, p1 = CFG$SENS_P1S,
+                    scheme = CFG$SENS_SCHEMES, rule = CFG$SENS_RULES,
+                    KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE)
+  sg$pi1_nom <- sg$pi1
+  sg$n1 <- floor(sg$n * sg$pi1_nom); sg$n2 <- sg$n - sg$n1
+  sg$pi1 <- sg$n1 / sg$n                         
+  sg$p2 <- mapply(solve_p2, sg$target_V, sg$p1, sg$pi1)
+  sg <- sg[!is.na(sg$p2) & pmin(sg$n1, sg$n2) >= CFG$MIN_GROUP_N, ]
+  Rs <- if (is.null(CFG$SENS_N_REP)) CFG$N_REP else CFG$SENS_N_REP
+  cellkey <- paste(sg$scheme, sg$n, sg$target_V, sg$pi1, sg$p1, sep = "|")
+  ucell <- unique(cellkey)
+  set.seed(CFG$MASTER_SEED + 1L)
+  cellseed <- setNames(sample.int(.Machine$integer.max, length(ucell)), ucell)
+  sg$seed <- unname(cellseed[cellkey])
+  rownames(sg) <- NULL; sg$sid <- seq_len(nrow(sg))
+  SCHK <- file.path(DIRS$chk, "duyarlilik")
+  if (isTRUE(CFG$FRESH_START) && dir.exists(SCHK)) unlink(SCHK, recursive = TRUE)
+  if (!dir.exists(SCHK)) dir.create(SCHK, recursive = TRUE)
+  sfp <- paste(CFG$CODE_VERSION, FUN_HASH, Rs, CFG$N_BOOT, CFG$N_POST,
+               CFG$CONF_LEVEL, sg$rule, sg$scheme,
+               sg$n, sg$target_V, sg$pi1, sg$p1, sg$seed, sep = "|")
+  say(sprintf("\nHaldane sensitivity analysis: %d jobs (%d scenarios x %d rules)\n",
+              nrow(sg), nrow(sg) / length(CFG$SENS_RULES), length(CFG$SENS_RULES)))
+  s_done <- 0L; s_todo <- integer(0); t_sens <- Sys.time()
+  PRG_S <- file.path(DIRS$chk, "ilerleme_duyarlilik")
+  if (isTRUE(CFG$SHOW_PROGRESS)) {
+    if (dir.exists(PRG_S)) unlink(PRG_S, recursive = TRUE)
+    dir.create(PRG_S, recursive = TRUE)
+  }
+  sread <- function(i) {
+    f <- file.path(SCHK, sprintf("s_%05d.rds", sg$sid[i]))
+    if (!file.exists(f)) return(NULL)
+    o <- tryCatch(readRDS(f), error = function(e) NULL)
+    if (is.null(o) || is.null(o$fp) || o$fp != sfp[i]) {
+      try(file.remove(f), silent = TRUE); return(NULL) }
+    o
+  }
+  for (i in seq_len(nrow(sg))) {
+    if (!is.null(sread(i))) { s_done <- s_done + 1L; next }
+    s_todo <- c(s_todo, i)
+  }
+
+  if (length(s_todo)) {
+    scl <- NULL
+    if (CFG$N_CORES > 1L) {
+      scl <- makeCluster(CFG$N_CORES); registerDoParallel(scl)
+      export_to_workers(scl)
+    } else registerDoSEQ()
+    s_bsize <- max(1L, CFG$N_CORES)
+    sbat <- split(s_todo, ceiling(seq_along(s_todo) / s_bsize))
+    for (bi in seq_along(sbat)) {
+      idx <- sbat[[bi]]
+      sres <- foreach(i = idx, .errorhandling = "pass") %dopar% {
+        g <- sg[i, ]
+        pg <- if (isTRUE(CFG$SHOW_PROGRESS))
+          make_progress(dir = PRG_S, job_id = i, n_jobs = nrow(sg),
+                        label = sprintf("n=%d V=%.2f %s", g$n, g$target_V, g$rule),
+                        to_console = (CFG$N_CORES <= 1L),
+                        every_pct = CFG$PROGRESS_EVERY_PCT) else NULL
+        r <- run_one_scenario(n = g$n, target_V = g$target_V, pi1 = g$pi1,
+                              scheme = g$scheme, R = Rs, B = CFG$N_BOOT,
+                              n_post = CFG$N_POST, level = CFG$CONF_LEVEL,
+                              rule = g$rule, seed = g$seed, p1 = g$p1,
+                              progress = pg)
+        list(i = i, sid = g$sid, rule = g$rule, ci = r$ci, pe = r$pe)
+      }
+      for (o in sres) {
+        if (inherits(o, "error")) {
+          say("\n!! Sensitivity error: ", conditionMessage(o), "\n"); next }
+        saveRDS(list(fp = sfp[o$i], rule = o$rule, ci = o$ci, pe = o$pe),
+                file.path(SCHK, sprintf("s_%05d.rds", o$sid)))
+        s_done <- s_done + 1L
+      }
+      if (isTRUE(CFG$SHOW_PROGRESS))
+        progress_line(PRG_S, s_done, nrow(sg), t_sens, phase = "DUYARLILIK ")
+    }
+    if (!is.null(scl)) stopCluster(scl)
+  }
+  if (isTRUE(CFG$SHOW_PROGRESS)) cat("\n")
+  sl <- lapply(seq_len(nrow(sg)), sread)
+  if (all(!vapply(sl, is.null, logical(1)))) {
+    sci <- do.call(rbind, Map(function(o) cbind(rule = o$rule, o$ci), sl))
+    spe <- do.call(rbind, Map(function(o) cbind(rule = o$rule, o$pe), sl))
+    write.csv(sci, pth("S4_haldane_raw_intervals.csv"), row.names = FALSE)
+    write.csv(spe, pth("S5_haldane_raw_point.csv"), row.names = FALSE)
+    write.csv(sg,  pth("S6_haldane_design.csv"), row.names = FALSE)
+    .agg <- function(v) aggregate(stats::as.formula(paste(v, "~ rule + method + target_V")),
+                                  sci, mean, na.action = stats::na.omit)
+    S1 <- Reduce(function(x, y) merge(x, y, by = c("rule", "method", "target_V"),
+                                      all = TRUE),
+                 lapply(c("coverage_uncond", "coverage", "width_mean",
+                          "prop_include_zero", "haldane_rate_boot",
+                          "prop_computable"), .agg))
+    S1 <- S1[order(S1$target_V, S1$method, S1$rule), ]
+    write.csv(S1, pth("S1_haldane_sensitivity_intervals.csv"), row.names = FALSE)
+    mean_finite <- function(x) {
+      z <- x[is.finite(x)]
+      if (!length(z)) NA_real_ else mean(z)
+    }
+    grp <- list(rule = spe$rule, estimator = spe$estimator)
+    S2_perf <- aggregate(spe[, c("bias", "variance", "mse")],
+                         by = grp, FUN = mean_finite)
+    S2_comp <- aggregate(spe[, c("n_computable", "prop_computable_pe")],
+                         by = grp, FUN = mean)
+    S2 <- merge(S2_perf, S2_comp, by = c("rule", "estimator"),
+                all = TRUE, sort = FALSE)
+    S2 <- S2[order(S2$estimator, S2$rule), ]
+    write.csv(S2, pth("S2_haldane_sensitivity_point.csv"), row.names = FALSE)
+    w <- stats::reshape(S1[, c("rule", "method", "target_V", "coverage_uncond")],
+                        idvar = c("method", "target_V"), timevar = "rule",
+                        direction = "wide")
+    names(w) <- sub("coverage_uncond\\.", "cov_", names(w))
+    rc <- grep("^cov_", names(w))
+    w$max_abs_diff <- apply(w[, rc, drop = FALSE], 1,
+                            function(x) diff(range(x, na.rm = TRUE)))
+    w <- w[order(-w$max_abs_diff), ]
+    write.csv(w, pth("S3_haldane_rule_differences.csv"), row.names = FALSE)
+    say(sprintf("Sensitivity: largest rule-induced coverage difference = %.4f (%s, V=%.2f)\n",
+                w$max_abs_diff[1], as.character(w$method[1]), w$target_V[1]))
+    say(sprintf("  difference < 0.01 for %%%.0f of constructions\n",
+                100 * mean(w$max_abs_diff < 0.01)))
+  } else say("Sensitivity analysis incomplete; re-run the script.\n")
+  .tm_bolum1b_haldane()
+}
+
+say("\n============ A) POINT ESTIMATION (Table P1) ============\n")
+s1 <- P1[, c("scheme", "estimator", "mean_bias", "mean_variance", "mean_mse")]
+say(paste(capture.output(print(s1, digits = 4, row.names = FALSE)), collapse = "\n"), "\n")
+
+say("\n============ B) INTERVAL ESTIMATION (Table T1) ============\n")
+s2 <- T1[, c("scheme", "method", "covu_min", "covu_median", "covu_max",
+             "covu_n_outside_band", "covu_mean_abs_dev", "width_mean")]
+say(paste(capture.output(print(s2, digits = 3, row.names = FALSE)), collapse = "\n"), "\n")
+
+if (exists("T6s")) {
+  say("\n============ C) BOUNDARY CASE V = 0 (Table T6b) ============\n")
+  say(paste(capture.output(print(T6s, digits = 3, row.names = FALSE)),
+            collapse = "\n"), "\n")
+}
+for (dd in c(file.path(DIRS$chk, "ilerleme"), file.path(DIRS$chk, "ilerleme_duyarlilik")))
+  if (dir.exists(dd)) unlink(dd, recursive = TRUE)
+say("\nBitis: ", format(Sys.time()), "\n")
+say("Cikti dizini: ", normalizePath(OUT), "\n")
+say("  tablolar/ , grafikler/ , ham_veri/ , kontrol_noktalari/\n")
+}
+
+.tm_bolum1_ana_simulasyon()
+} 
+
+
+if (isTRUE(RUN_REALDATA)) {
+.tm_bolum2_gercek_veri <- section_timer("bolum2_gercek_veri")
+say("=========================================================\n",
+    " Cramer's V - real-data application\n",
+    " Baslangic : ", format(Sys.time()), "\n",
+    " Cikti     : ", normalizePath(OUT), "\n",
+    "=========================================================\n\n")
+
+datasets <- list()
+
+datasets[["A_tea_tasting"]] <- list(
+  tab = matrix(c(3, 1, 1, 3), nrow = 2, byrow = TRUE,
+               dimnames = list(Guess = c("Milk first", "Tea first"),
+                               Truth = c("Milk first", "Tea first"))),
+  label = "A. Tea tasting (Fisher 1935), n = 8",
+  scheme = "multinomial",
+  exact_test = TRUE, illustration_only = TRUE,
+  note = paste("Extremely sparse; both margins fixed by design (hypergeometric).",
+               "Interval display only; asymptotic p not reported."))
+
+if (HAS_MASS) {
+  bw <- MASS::birthwt
+  bw$low_f   <- factor(bw$low,   levels = c(1, 0), labels = c("<2500 g", ">=2500 g"))
+  bw$smoke_f <- factor(bw$smoke, levels = c(1, 0), labels = c("Smoker", "Non-smoker"))
+  bw$ht_f    <- factor(bw$ht,    levels = c(1, 0), labels = c("HT +", "HT -"))
+
+  datasets[["B_birthwt_ht"]] <- list(
+    tab = table(bw$low_f, bw$ht_f),
+    label = "B. Low birth weight x hypertension (birthwt), n = 189",
+    scheme = "multinomial",
+    note = "Sparse cell in real data (HT, only 12 observations).")
+
+  RNGkind("L'Ecuyer-CMRG", "Inversion", "Rejection")
+  set.seed(RCFG$MASTER_SEED + 101L)
+  idx <- sample(nrow(bw), min(RCFG$SUBSAMPLE_N, nrow(bw)))
+  sub <- bw[idx, ]
+  datasets[["C_birthwt_sub40"]] <- list(
+    tab = table(droplevels(sub$low_f), droplevels(sub$smoke_f)),
+    label = sprintf("C. birthwt random subsample x smoking, n = %d", nrow(sub)),
+    scheme = "multinomial",
+    note = "Mimics a small study; same population, small n.")
+
+  datasets[["D_birthwt_smoke"]] <- list(
+    tab = table(bw$low_f, bw$smoke_f),
+    label = "D. Low birth weight x smoking (birthwt), n = 189",
+    scheme = "multinomial",
+    note = "Classic epidemiological 2x2 table.")
+} else {
+  say("!! MASS package not found; datasets B, C and D are skipped.\n",
+      "   install.packages(\"MASS\") to install it.\n\n")
+}
+
+tt <- margin.table(Titanic, c(4, 2))
+tt <- tt[c("Yes", "No"), c("Female", "Male")]
+dimnames(tt) <- list(Hayatta = c("Evet", "Hayir"), Cinsiyet = c("Kadin", "Erkek"))
+datasets[["E_titanic"]] <- list(
+  tab = tt,
+  label = "E. Titanic: survival x sex, n = 2201",
+  scheme = "multinomial",
+  note = "Large sample; constructions are expected to converge.")
+
+say("Tables to be analysed:\n")
+for (nm in names(datasets)) {
+  d <- datasets[[nm]]
+  say("\n--- ", d$label, "  [", d$scheme, "] ---\n")
+  say(paste(capture.output(print(d$tab)), collapse = "\n"), "\n")
+  cvx <- cv_from_counts(d$tab[1, 1], d$tab[1, 2], d$tab[2, 1], d$tab[2, 2],
+                        RCFG$DEGENERATE_RULE)
+  if (isTRUE(d$exact_test)) {
+    pex <- stats::fisher.test(d$tab)$p.value
+    say(sprintf("V-sapka = %.4f | Bergsma V = %.4f | Fisher KESIN p = %.4g | n = %d\n",
+                cvx$V, bergsma_V(cvx$chi2, cvx$n), pex, cvx$n))
+    say("  (asymptotic Pearson p-value not reported: not valid at n = 8)\n")
+  } else {
+    say(sprintf("V-sapka = %.4f | Bergsma V = %.4f | chi2 = %.3f | p = %.4g | n = %d\n",
+                cvx$V, bergsma_V(cvx$chi2, cvx$n), cvx$chi2,
+                pchisq(cvx$chi2, 1, lower.tail = FALSE), cvx$n))
+  }
+  say("Not: ", d$note, "\n")
+}
+say("\n")
+
+jobs <- expand.grid(ds = names(datasets), rep = seq_len(RCFG$N_REPEAT),
+                    stringsAsFactors = FALSE)
+RNGkind("L'Ecuyer-CMRG", "Inversion", "Rejection")
+set.seed(RCFG$MASTER_SEED + 202L)
+jobs$seed <- sample.int(.Machine$integer.max, nrow(jobs))
+
+nc <- min(RCFG$N_CORES, nrow(jobs))
+say(sprintf("Parallel analysis: %d jobs, %d cores...\n", nrow(jobs), nc))
+t0 <- Sys.time()
+
+if (nc > 1L) {
+  cl <- makeCluster(nc)
+  on.exit({ try(stopCluster(cl), silent = TRUE) }, add = TRUE)
+  registerDoParallel(cl)
+  export_to_workers(cl)
+} else {
+  registerDoSEQ()
+}
+
+t_prog <- Sys.time(); n_j <- nrow(jobs)
+run_job <- function(i) {
+  j <- jobs[i, ]
+  d <- datasets[[j$ds]]
+  out <- analyse_table(d$tab, scheme = d$scheme, B = RCFG$N_BOOT,
+                       n_post = RCFG$N_POST, level = RCFG$CONF_LEVEL,
+                       rule = RCFG$DEGENERATE_RULE, seed = j$seed)
+  out$dataset <- j$ds; out$rep <- j$rep; out$label <- d$label
+  if (isTRUE(d$exact_test)) {
+    out$p_chisq <- NA_real_
+    out$p_exact <- stats::fisher.test(d$tab)$p.value
+  } else {
+    out$p_exact <- NA_real_
+  }
+  out
+}
+
+rd_bsize <- max(1L, nc)
+batches <- split(seq_len(n_j), ceiling(seq_len(n_j) / rd_bsize))
+raw <- NULL; n_done <- 0L
+for (bi in seq_along(batches)) {
+  idx <- batches[[bi]]
+  part <- foreach(i = idx, .combine = rbind, .errorhandling = "pass") %dopar% run_job(i)
+  raw <- if (is.null(raw)) part else rbind(raw, part)
+  n_done <- n_done + length(idx)
+  if (isTRUE(RCFG$SHOW_PROGRESS)) {
+    el <- as.numeric(difftime(Sys.time(), t_prog, units = "secs"))
+    fr <- n_done / n_j
+    cat(sprintf("\r  REAL DATA %s %5.1f%%  |  batch %d/%d  |  job %d/%d  |  elapsed %s  remaining ~%s   ",
+                bar(fr), 100 * fr, bi, length(batches), n_done, n_j,
+                fmt_hms(el), fmt_hms(if (fr > 0) el * (1 - fr) / fr else NA_real_)))
+    utils::flush.console()
+  }
+}
+if (isTRUE(RCFG$SHOW_PROGRESS)) cat("\n")
+if (nc > 1L) stopCluster(cl)
+say(sprintf("Tamamlandi (%.1f sn).\n\n",
+            as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+
+bad <- if (is.data.frame(raw)) NULL else Filter(function(x) inherits(x, "error"), raw)
+if (length(bad)) { say("!! An error occurred:\n"); print(bad[[1]]); stop("Analysis failed.") }
+raw$method  <- factor(as.character(raw$method), levels = METHOD_LEVELS)
+raw$dataset <- factor(raw$dataset, levels = names(datasets))
+write.csv(raw, pth("raw_all_repeats.csv"), row.names = FALSE)
+
+R1 <- do.call(rbind, lapply(
+  split(raw, list(raw$dataset, raw$method), drop = TRUE), function(d) data.frame(
+    dataset = d$dataset[1], label = d$label[1], method = d$method[1],
+    n = d$n[1], V_hat = d$V_hat[1], V_bergsma = d$V_bergsma[1],
+    chi2 = d$chi2[1], p_chisq = d$p_chisq[1],
+    p_exact = d$p_exact[1],
+    lower = mean(d$lower, na.rm = TRUE), upper = mean(d$upper, na.rm = TRUE),
+    width = mean(d$width, na.rm = TRUE),
+    lower_median = stats::median(d$lower, na.rm = TRUE),
+    lower_sd_MC = stats::sd(d$lower, na.rm = TRUE),
+    upper_sd_MC = stats::sd(d$upper, na.rm = TRUE),
+    n_success = sum(is.finite(d$lower)), n_rep = nrow(d),
+    exclusion_rate_MC = mean(d$lower > 0, na.rm = TRUE),
+    excludes_zero = as.integer(stats::median(d$lower, na.rm = TRUE) > 0),
+    row.names = NULL)))
+R1 <- R1[order(R1$dataset, R1$method), ]
+R1$ci_text <- sprintf("[%.3f, %.3f]", R1$lower, R1$upper)
+write.csv(R1, pth("R1_intervals_by_method.csv"), row.names = FALSE)
+
+R2 <- do.call(rbind, lapply(split(R1, R1$dataset, drop = TRUE), function(d) {
+  dm <- d[!is.na(d$lower) & !is.na(d$upper), ]
+  data.frame(dataset = d$dataset[1], label = d$label[1], n = d$n[1],
+             V_hat = d$V_hat[1], V_bergsma = d$V_bergsma[1],
+             p_chisq = d$p_chisq[1], p_exact = d$p_exact[1],
+             lower_min = min(dm$lower), lower_max = max(dm$lower),
+             upper_min = min(dm$upper), upper_max = max(dm$upper),
+             width_min = min(dm$width), width_max = max(dm$width),
+             width_ratio = max(dm$width) / min(dm$width),
+             n_excluding_zero = sum(dm$excludes_zero == 1, na.rm = TRUE),
+             n_methods = nrow(dm),
+             row.names = NULL) }))
+write.csv(R2, pth("R2_between_method_spread.csv"), row.names = FALSE)
+
+R3 <- reshape(R1[, c("dataset", "method", "ci_text")],
+              idvar = "method", timevar = "dataset", direction = "wide")
+names(R3) <- sub("ci_text\\.", "", names(R3))
+R3 <- R3[match(METHOD_LEVELS, R3$method), ]
+write.csv(R3, pth("R3_publication_ready.csv"), row.names = FALSE)
+
+if (requireNamespace("writexl", quietly = TRUE)) {
+  writexl::write_xlsx(list(R1_intervals = R1, R2_spread = R2,
+                           R3_publication = R3, raw = raw),
+                      pth("tables_all.xlsx"))
+  say("Saved: ", basename(pth("tables_all.xlsx")), "\n")
+}
+
+save_fig <- function(p, name, w = RCFG$FIG_WIDTH, h = RCFG$FIG_HEIGHT) {
+  ggsave(pth(name, ".png"), p, width = w, height = h, dpi = RCFG$FIG_DPI,
+         limitsize = FALSE)
+  if (isTRUE(RCFG$SAVE_PDF)) ggsave(pth(name, ".pdf"), p, width = w, height = h,
+                                    limitsize = FALSE)
+  say("Saved: ", basename(pth(name, ".png")), "\n")
+}
+thm <- theme_pub() + theme(legend.position = "none")
+
+fam <- function(m) {
+  m <- as.character(m)
+  ifelse(grepl("^Exact", m), "Exact",
+  ifelse(grepl("^(NCP|Fisher-z|Wald)", m), "Analytic",
+  ifelse(grepl("^Boot", m), "Bootstrap",
+  ifelse(grepl("^Bayes", m), "Bayes", "Sufficient bootstrap"))))
+}
+R1$family <- factor(fam(R1$method),
+                    levels = c("Analytic", "Bootstrap", "Bayes",
+                               "Sufficient bootstrap", "Exact"))
+famcol <- c(Analytic = "#D62728", Bootstrap = "#1F77B4",
+            Bayes = "#2CA02C", `Sufficient bootstrap` = "#7F7F7F",
+            Exact = "#000000")
+
+p1 <- ggplot(R1, aes(y = factor(method, levels = rev(METHOD_LEVELS)),
+                     x = V_hat, colour = family)) +
+  geom_vline(aes(xintercept = V_hat), linetype = 2, linewidth = .35,
+             colour = "grey40") +
+  geom_vline(xintercept = 0, linewidth = .3, colour = "grey20") +
+  geom_errorbarh(aes(xmin = lower, xmax = upper), height = .35, linewidth = .7) +
+  geom_point(size = 1.9) +
+  facet_wrap(~ label, scales = "free_x", ncol = 2) +
+  scale_colour_manual(values = famcol) +
+  labs(title = sprintf("The same 2x2 table, %d different 95%% confidence intervals",
+                       length(METHOD_LEVELS)),
+       subtitle = paste0("Dashed vertical line: V-hat. ",
+                         "Solid vertical line: independence (V = 0). ",
+                         "Colour: construction family."),
+       x = "Cramer's V", y = NULL) + thm +
+  theme(legend.position = "bottom", legend.title = element_blank())
+save_fig(p1, "G1_forest_all_datasets", h = 3 + 2.4 * ceiling(length(datasets) / 2))
+
+p2 <- ggplot(R1, aes(x = factor(method, levels = rev(METHOD_LEVELS)),
+                     y = width, fill = family)) +
+  geom_col(width = .7) + coord_flip() +
+  facet_wrap(~ label, scales = "free_x", ncol = 2) +
+  scale_fill_manual(values = famcol) +
+  labs(title = "Interval width across constructions",
+       x = NULL, y = "95% interval width") + thm +
+  theme(legend.position = "bottom", legend.title = element_blank())
+save_fig(p2, "G2_width_comparison", h = 3 + 2.4 * ceiling(length(datasets) / 2))
+
+if (RCFG$N_REPEAT > 1) {
+  mc <- R1[R1$lower_sd_MC > 0 | R1$upper_sd_MC > 0, ]
+  if (nrow(mc)) {
+    mcl <- rbind(data.frame(mc[, c("label", "method")], bound = "lower endpoint",
+                            sd = mc$lower_sd_MC),
+                 data.frame(mc[, c("label", "method")], bound = "upper endpoint",
+                            sd = mc$upper_sd_MC))
+    p3 <- ggplot(mcl, aes(x = factor(method, levels = rev(METHOD_LEVELS)),
+                          y = sd, fill = bound)) +
+      geom_col(position = position_dodge(width = .8), width = .7) +
+      coord_flip() + facet_wrap(~ label, scales = "free_x", ncol = 2) +
+      scale_fill_manual(values = c("lower endpoint" = "#D95F02",
+                                   "upper endpoint" = "#1B9E77")) +
+      labs(title = sprintf("Monte Carlo variability of the interval endpoints (%d repeats)",
+                           RCFG$N_REPEAT),
+           subtitle = paste0("B = ", format(RCFG$N_BOOT, big.mark = " "),
+                             " bootstrap / ", format(RCFG$N_POST, big.mark = " "),
+                             " posterior draws. Smaller = more reproducible."),
+           x = NULL, y = "standard deviation of the endpoint") + thm +
+      theme(legend.position = "bottom", legend.title = element_blank())
+    save_fig(p3, "G3_monte_carlo_variability",
+             h = 3 + 2.4 * ceiling(length(datasets) / 2))
+  }
+}
+
+say("\n============ BETWEEN-CONSTRUCTION SPREAD (Table R2) ============\n")
+sh <- R2[, c("label", "n", "V_hat", "lower_min", "lower_max", "upper_min",
+             "upper_max", "width_ratio", "n_excluding_zero", "n_methods")]
+names(sh) <- c("veri", "n", "V-sapka", "alt min", "alt maks", "upper min",
+               "upper max", "width ratio", "0'i dislayan", "construction")
+say(paste(capture.output(print(sh, digits = 3, row.names = FALSE)),
+          collapse = "\n"), "\n")
+
+say("\n============ ALL INTERVALS (Table R3) ============\n")
+say(paste(capture.output(print(R3, row.names = FALSE)), collapse = "\n"), "\n")
+
+say("\nBitis: ", format(Sys.time()), "\n")
+say("All output files: ", normalizePath(OUT), "\n")
+cat("\nFiles produced:\n")
+print(basename(sort(list.files(DIRS$tab, pattern = CFG$FILE_PREFIX))))
+
+.tm_bolum2_gercek_veri()
+} 
+
+
+if (isTRUE(RUN_HPD)) {
+.tm_bolum3_hpd <- section_timer("bolum3_hpd")
+if (!"bw_factor" %in% names(formals(hdi_sorted)))
+  stop("Function library is incompatible with this script: hdi_sorted() ",
+       "does not support the bw_factor argument.")
+
+run_cell <- function(n, pi1, p1, R, npost_grid, bw_grid, level, seed,
+                     cell_i = 1L, n_cells = 1L, t_start = Sys.time()) {
+  RNGkind("L'Ecuyer-CMRG", "Inversion", "Rejection")
+  set.seed(seed)
+  n1 <- floor(n * pi1); n2 <- n - n1
+  npmax <- max(npost_grid)
+  al <- 1 - level
+
+  A <- stats::rbinom(R, n1, p1)
+  B <- stats::rbinom(R, n2, p1)
+
+  keys <- expand.grid(n_post = npost_grid, bw = bw_grid, KEEP.OUT.ATTRS = FALSE)
+  hpd_excl <- integer(nrow(keys)); eti_excl <- integer(nrow(keys))
+
+  for (i in seq_len(R)) {
+    if (isTRUE(HCFG$SHOW_PROGRESS) && (i %% max(1L, R %/% 20L) == 0 || i == R)) {
+      fi <- i / R
+      fo <- ((cell_i - 1) + fi) / n_cells
+      el <- as.numeric(difftime(Sys.time(), t_start, units = "secs"))
+      cat(sprintf("\r  %s cell %5.1f%%  |  %s overall %5.1f%%  |  cell %d/%d (n=%d)  elapsed %s  remaining ~%s   ",
+                  bar(fi, 14), 100 * fi, bar(fo, 18), 100 * fo, cell_i, n_cells,
+                  n, fmt_hms(el), fmt_hms(if (fo > 0) el * (1 - fo) / fo else NA_real_)))
+      utils::flush.console()
+    }
+    q1 <- stats::rbeta(npmax, A[i] + 0.5, n1 - A[i] + 0.5)
+    q2 <- stats::rbeta(npmax, B[i] + 0.5, n2 - B[i] + 0.5)
+    Vall <- V_pop_pb(q1, q2, n1 / n)
+    for (np in npost_grid) {
+      Vp <- sort.int(Vall[seq_len(np)], method = "quick")
+      lo_eti <- q_sorted(Vp, al / 2)
+      for (bw in bw_grid) {
+        j <- which(keys$n_post == np & keys$bw == bw)
+        ci <- hdi_sorted(Vp, level = level, boundary = 0, bw_factor = bw)
+        hpd_excl[j] <- hpd_excl[j] + (is.finite(ci[1]) && ci[1] > 0)
+        eti_excl[j] <- eti_excl[j] + (is.finite(lo_eti) && lo_eti > 0)
+      }
+    }
+  }
+  data.frame(n = n, pi1 = pi1, p1 = p1, n_post = keys$n_post,
+             bw_factor = keys$bw, R = R,
+             false_excl_HPD = hpd_excl / R,
+             mcse_HPD = sqrt((hpd_excl / R) * (1 - hpd_excl / R) / R),
+             false_excl_equal_tailed = eti_excl / R,
+             row.names = NULL)
+}
+
+RNGkind("L'Ecuyer-CMRG", "Inversion", "Rejection"); set.seed(HCFG$MASTER_SEED)
+cell_seed <- sample.int(.Machine$integer.max, length(HCFG$CELLS))
+
+cat(sprintf(paste0("HPD stability analysis: %d cells x %d posterior sizes x %d bandwidths = ",
+                   "%d conditions\n  (all conditions share the same observations and the same posterior ",
+                   "draws; bw = 1 is the main-analysis setting)\n"),
+            length(HCFG$CELLS), length(HCFG$N_POST_GRID), length(HCFG$BW_GRID),
+            length(HCFG$CELLS) * length(HCFG$N_POST_GRID) * length(HCFG$BW_GRID)))
+t0 <- Sys.time()
+res <- do.call(rbind, lapply(seq_along(HCFG$CELLS), function(ci) {
+  cc <- HCFG$CELLS[[ci]]
+  out <- run_cell(cc[["n"]], cc[["pi1"]], cc[["p1"]], HCFG$N_REP,
+                  HCFG$N_POST_GRID, HCFG$BW_GRID, HCFG$CONF_LEVEL,
+                  cell_seed[ci], cell_i = ci, n_cells = length(HCFG$CELLS),
+                  t_start = t0)
+  if (isTRUE(HCFG$SHOW_PROGRESS)) cat("\n")
+  for (r in seq_len(nrow(out)))
+    cat(sprintf("  n=%3d pi1=%.2f p1=%.2f | np=%5d bw=x%.1f -> HPD %.3f | ETI %.3f\n",
+                out$n[r], out$pi1[r], out$p1[r], out$n_post[r],
+                out$bw_factor[r], out$false_excl_HPD[r],
+                out$false_excl_equal_tailed[r]))
+  out
+}))
+cat(sprintf("(%.0f sn)\n\n", as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+
+write.csv(res, pth("S7_hpd_robustness.csv"), row.names = FALSE)
+
+cat("=== OZET ===\n")
+cat(sprintf("Boundary-aware HPD false-exclusion rate: %.3f - %.3f (median %.3f)\n",
+            min(res$false_excl_HPD), max(res$false_excl_HPD),
+            stats::median(res$false_excl_HPD)))
+cat(sprintf("Equal-tailed credible interval          : %.3f - %.3f\n",
+            min(res$false_excl_equal_tailed), max(res$false_excl_equal_tailed)))
+ag <- aggregate(false_excl_HPD ~ n_post + bw_factor, res, mean)
+cat("\nCell average by setting (HPD):\n")
+print(ag, row.names = FALSE, digits = 4)
+cat(sprintf("\nRange of setting averages: %.4f - %.4f\n",
+            min(ag$false_excl_HPD), max(ag$false_excl_HPD)))
+cat("\nMain-analysis setting (np = 2000, bw = 1):\n")
+print(res[res$n_post == 2000 & res$bw_factor == 1,
+          c("n", "pi1", "p1", "false_excl_HPD", "mcse_HPD")],
+      row.names = FALSE, digits = 3)
+
+if (isTRUE(HCFG$MAKE_PLOT) && requireNamespace("ggplot2", quietly = TRUE)) {
+  library(ggplot2)
+  res$cell <- factor(sprintf("n=%d, pi1=%.2f, p1=%.2f", res$n, res$pi1, res$p1))
+  p <- ggplot(res, aes(x = factor(bw_factor), y = false_excl_HPD,
+                       fill = factor(n_post))) +
+    geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+    geom_errorbar(aes(ymin = pmax(0, false_excl_HPD - 1.96 * mcse_HPD),
+                      ymax = false_excl_HPD + 1.96 * mcse_HPD),
+                  position = position_dodge(width = 0.8), width = 0.15) +
+    geom_hline(yintercept = 1 - HCFG$CONF_LEVEL, linetype = 2) +
+    facet_wrap(~ cell, ncol = 2) +
+    scale_fill_brewer(palette = "Set2", name = "posterior draws") +
+    labs(title = "Boundary-aware HPD: stability across tuning choices (true V = 0)",
+         subtitle = paste0("Dashed line: nominal 5%; bandwidth factor 1 is the main analysis ",
+                           "setting. The equal-tailed interval returns 1.000 in every ",
+                           "condition (not shown)."),
+         x = "kernel bandwidth factor", y = "false-exclusion rate") +
+    theme_bw(base_size = 11) + theme(legend.position = "bottom")
+  ggsave(pth("S7_hpd_robustness.png"), p, width = 10, height = 7, dpi = 300)
+  cat("\nSaved:", basename(pth("S7_hpd_robustness.png")), "\n")
+}
+cat("Saved:", basename(pth("S7_hpd_robustness.csv")), "\n")
+
+.tm_bolum3_hpd()
+} 
+
+if (isTRUE(RUN_SUBMISSION_FIGS)) {
+.tm_bolum4_sekiller <- section_timer("bolum4_sekiller")
+OUT_ROOT <- OUT
+.fig_need <- c(file.path(DIRS$raw, paste0(CFG$FILE_PREFIX, "_results_intervals.csv")),
+               file.path(DIRS$raw, paste0(CFG$FILE_PREFIX, "_results_point.csv")),
+               file.path(DIRS$tab, paste0(CFG$FILE_PREFIX, "_P1_estimator_summary.csv")),
+               file.path(DIRS$tab, paste0(CFG$FILE_PREFIX, "_P2_legacy_vs_correct_MSE.csv")),
+               file.path(DIRS$tab, paste0(CFG$FILE_PREFIX, "_T1_method_summary.csv")),
+               file.path(DIRS$tab, paste0(CFG$FILE_PREFIX, "_T6_boundary_V0.csv")),
+               file.path(DIRS$tab, paste0(CFG$FILE_PREFIX, "_R1_intervals_by_method.csv")),
+               file.path(DIRS$tab, paste0(CFG$FILE_PREFIX, "_S3_haldane_rule_differences.csv")),
+               file.path(DIRS$tab, paste0(CFG$FILE_PREFIX, "_S7_hpd_robustness.csv")))
+.fig_missing <- .fig_need[!file.exists(.fig_need)]
+if (length(.fig_missing)) {
+  say("\nSubmission figures skipped; missing input(s):\n")
+  for (f in .fig_missing) say("   ", basename(f), "\n")
+  say("   (run Parts 1-3 first)\n")
+} else {
+local({
+D <- paste0(DIRS$tab, "/")
+H <- paste0(DIRS$raw, "/")
+OUT <- file.path(OUT_ROOT, "figures_submission"); dir.create(OUT, showWarnings = FALSE, recursive = TRUE)
+
+theme_pub <- function(base = 10.5) {
+  theme_bw(base_size = base) +
+    theme(plot.title = element_text(face = "bold", size = base + 1.5, margin = margin(b = 3)),
+          plot.subtitle = element_text(size = base - 1.2, colour = "grey30", margin = margin(b = 7)),
+          plot.caption = element_text(size = base - 2.5, colour = "grey45", hjust = 0, margin = margin(t = 7)),
+          axis.title = element_text(size = base - 0.5),
+          axis.text = element_text(size = base - 1.5, colour = "grey20"),
+          panel.grid.major.y = element_line(colour = "grey90", linewidth = .3),
+          panel.grid.major.x = element_line(colour = "grey93", linewidth = .25),
+          panel.grid.minor = element_blank(),
+          panel.border = element_rect(colour = "grey65", linewidth = .4),
+          strip.background = element_rect(fill = "grey95", colour = "grey65", linewidth = .4),
+          strip.text = element_text(size = base - 1.5, face = "bold", colour = "grey15",
+                                    margin = margin(3, 3, 3, 3)),
+          legend.position = "bottom", legend.title = element_blank(),
+          legend.key.size = unit(.9, "lines"), legend.text = element_text(size = base - 1.5),
+          legend.margin = margin(t = -4), plot.margin = margin(10, 14, 8, 10))
+}
+pal <- c("NCP-2sided"="#D55E00","NCP-2sided-df"="#E69F71","NCP-1sided-adj"="#8C3800",
+  "Fisher-z-n3"="#E69F00","Fisher-z-n1"="#F0C868","Wald-delta"="#8B6914",
+  "Boot-percentile"="#0072B2","Boot-BC"="#56B4E9","Boot-BCa"="#8FD3F4","Boot-t"="#004C78",
+  "Bayes-Jeffreys"="#009E73","Bayes-uniform"="#66C2A5","Bayes-Jeffreys-HPD"="#00664A",
+  "Bayes-Jeffreys-HPD-naive"="#A6DBC8","Suff-percentile"="#7F7F7F","Suff-rescaled"="#CC79A7",
+  "Exact-CP-Projection"="#000000")
+shp <- c("NCP-2sided"=16,"NCP-2sided-df"=1,"NCP-1sided-adj"=10,"Fisher-z-n3"=17,"Fisher-z-n1"=2,
+  "Wald-delta"=6,"Boot-percentile"=15,"Boot-BC"=0,"Boot-BCa"=7,"Boot-t"=12,"Bayes-Jeffreys"=18,
+  "Bayes-uniform"=5,"Bayes-Jeffreys-HPD"=9,"Bayes-Jeffreys-HPD-naive"=4,"Suff-percentile"=3,
+  "Suff-rescaled"=8,"Exact-CP-Projection"=13)
+epal <- c("PlugIn_Vhat"="#0072B2","Bergsma2013"="#D55E00","BootMean_Conventional"="#009E73",
+  "BootMean_Sufficient"="#7F7F7F","BootMean_FixedM"="#E69F00","BootMean_Subsample63"="#CC79A7",
+  "BootMean_Parametric"="#8B6914","BiasCorrected_Conventional"="#56B4E9")
+elab <- c(PlugIn_Vhat="Plug-in", Bergsma2013="Bergsma (2013)",
+  BootMean_Conventional="Conventional bootstrap mean", BootMean_Sufficient="Sufficient bootstrap mean",
+  BootMean_FixedM="Fixed-M mean", BootMean_Subsample63="Subsample-63 mean",
+  BootMean_Parametric="Parametric bootstrap mean", BiasCorrected_Conventional="Bias-corrected")
+MAIN_CI_METHODS <- c("Exact-CP-Projection", "NCP-2sided", "Fisher-z-n3",
+                     "Boot-percentile", "Suff-percentile", "Bayes-Jeffreys")
+BOUNDARY_CI_METHODS <- c(MAIN_CI_METHODS, "Bayes-Jeffreys-HPD")
+
+sav <- function(p, f, w = 11.0, h = 9.3) {
+  ok <- tryCatch({
+    ggsave(file.path(OUT, paste0(f, ".pdf")), p, width = w, height = h, device = cairo_pdf)
+    TRUE
+  }, error = function(e) { unlink(file.path(OUT, paste0(f, ".pdf"))); say("  ", f, " skipped: ", conditionMessage(e), "\n"); FALSE })
+  invisible(ok)
+}
+labV   <- function(x) paste0("V = ", formatC(as.numeric(x), format = "f", digits = 2))
+labP   <- function(x) paste0("p1 = ", formatC(as.numeric(x), format = "f", digits = 2))
+labBal <- function(x) ifelse(abs(as.numeric(x) - 0.5) < .01, "balanced 50/50", "unbalanced 25/75")
+
+iv <- read.csv(paste0(H, "cramerV_results_intervals.csv"))
+pe <- read.csv(paste0(H, "cramerV_results_point.csv"))
+P2 <- read.csv(paste0(D, "cramerV_P2_legacy_vs_correct_MSE.csv"))
+T1 <- read.csv(paste0(D, "cramerV_T1_method_summary.csv"))
+T6 <- read.csv(paste0(D, "cramerV_T6_boundary_V0.csv"))
+R1 <- read.csv(paste0(D, "cramerV_R1_intervals_by_method.csv"))
+S3 <- read.csv(paste0(D, "cramerV_S3_haldane_rule_differences.csv"))
+S7 <- read.csv(paste0(D, "cramerV_S7_hpd_robustness.csv"))
+
+g <- P2[P2$target_V > 0, ]
+g1 <- rbind(
+  data.frame(g[, c("scheme","n","target_V","p1","pi1")], gain = g$gain_legacy_pct,  metric = "Legacy measure"),
+  data.frame(g[, c("scheme","n","target_V","p1","pi1")], gain = g$gain_correct_pct, metric = "Correct measure"))
+g1$metric <- factor(g1$metric, levels = c("Legacy measure","Correct measure"))
+g1 <- aggregate(gain ~ scheme + n + target_V + p1 + metric, g1, mean)
+p <- ggplot(g1, aes(n, gain, colour = metric, group = metric)) +
+  geom_hline(yintercept = 0, linewidth = .45, colour = "grey25") +
+  geom_line(linewidth = .65) + geom_point(aes(shape = metric), size = 1.8, stroke = .6) +
+  scale_shape_manual(values = c(16, 17)) +
+  scale_colour_manual(values = c("Legacy measure" = "#D55E00", "Correct measure" = "#0072B2")) +
+  scale_x_log10(breaks = sort(unique(g1$n))) +
+  facet_grid(scheme + p1 ~ target_V, labeller = labeller(target_V = labV, p1 = labP)) +
+  labs(
+       x = "sample size n (log scale)", y = "reduction in mean squared error (%)") +
+  theme_pub()
+sav(p, "Fig1", 11.0, 9.3)
+
+MAIN_PE_METHODS <- c("PlugIn_Vhat", "Bergsma2013", "BootMean_Conventional",
+                     "BootMean_Sufficient", "BiasCorrected_Conventional")
+d <- pe[pe$target_V > 0 & pe$estimator %in% names(epal) &
+        pe$estimator %in% MAIN_PE_METHODS, ]
+d <- aggregate(mse ~ scheme + n + target_V + p1 + estimator, d, mean)
+d$estimator <- factor(d$estimator, levels = names(epal), labels = elab[names(epal)])
+p <- ggplot(d, aes(n, mse, colour = estimator, group = estimator)) +
+  geom_line(linewidth = .55, alpha = .85) + geom_point(size = 1.2) +
+  scale_x_log10(breaks = sort(unique(d$n))) + scale_y_log10() +
+  scale_colour_manual(values = setNames(unname(epal), elab[names(epal)])) +
+  facet_grid(scheme + p1 ~ target_V, labeller = labeller(target_V = labV, p1 = labP)) +
+  labs(
+       x = "sample size n (log scale)", y = "mean squared error (log scale)") +
+  theme_pub() + guides(colour = guide_legend(nrow = 3))
+sav(p, "Fig2", 11.0, 9.3)
+
+band <- data.frame(ymin = .925, ymax = .975)
+band_x <- function(x) {
+  x <- x[is.finite(x) & x > 0]
+  if (!length(x)) return(c(1e-6, 1))
+  c(min(x) / 1.5, max(x) * 1.5)
+}
+mk <- function(sch, tag) {
+  d <- iv[iv$scheme == sch & iv$target_V > 0 & iv$method %in% MAIN_CI_METHODS, ]
+  d$bal <- labBal(d$pi1)
+  ggplot(d, aes(n, coverage_uncond, colour = method, group = method)) +
+    geom_rect(data = transform(band, xmin = band_x(d$n)[1],
+                                    xmax = band_x(d$n)[2]),
+              inherit.aes = FALSE,
+              aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+              fill = "grey88", alpha = .55) +
+    geom_hline(yintercept = .95, linetype = 2, linewidth = .35, colour = "grey30") +
+    geom_line(linewidth = .5, alpha = .85) +
+    geom_point(aes(shape = method), size = 1.3, stroke = .5) +
+    scale_colour_manual(values = pal) + scale_shape_manual(values = shp) +
+    scale_x_log10(breaks = sort(unique(d$n))) +
+    facet_grid(p1 + bal ~ target_V, labeller = labeller(target_V = labV, p1 = labP)) +
+    labs(title = paste0("(", tag, ") ", sch, " sampling"),
+         x = "sample size n (log scale)", y = "coverage probability") +
+    theme_pub(9.5) + guides(colour = guide_legend(nrow = 4), shape = guide_legend(nrow = 4))
+}
+pa <- mk("product-binomial", "a"); pb <- mk("multinomial", "b")
+fig3_ok <- tryCatch({
+pdf(file.path(OUT, "Fig3.pdf"), width = 11.0, height = 15.5, onefile = TRUE)
+gridExtra_ok <- requireNamespace("gridExtra", quietly = TRUE)
+if (gridExtra_ok) {
+  gridExtra::grid.arrange(pa, pb, ncol = 1)
+} else {
+  vp <- function(r) grid::viewport(layout.pos.row = r, layout.pos.col = 1)
+  grid::grid.newpage()
+  grid::pushViewport(grid::viewport(layout = grid::grid.layout(2, 1)))
+  print(pa, vp = vp(1)); print(pb, vp = vp(2))
+}
+dev.off()
+TRUE }, error = function(e) { try(dev.off(), silent = TRUE); unlink(file.path(OUT, "Fig3.pdf")); say("  Fig3 skipped: ", conditionMessage(e), "\n"); FALSE })
+
+d <- iv[iv$target_V > 0 & iv$method %in% MAIN_CI_METHODS, ]
+dc <- aggregate(coverage_uncond ~ scheme + method + target_V + n, d, mean,
+                na.action = stats::na.omit)
+dw <- aggregate(width_mean ~ scheme + method + target_V + n, d, mean,
+                na.action = stats::na.omit)
+d <- merge(dc, dw, by = c("scheme", "method", "target_V", "n"))
+p <- ggplot(d, aes(width_mean, coverage_uncond, colour = method)) +
+  geom_rect(data = transform(band, xmin = band_x(d$width_mean)[1],
+                                  xmax = band_x(d$width_mean)[2]),
+            inherit.aes = FALSE,
+            aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+            fill = "grey88", alpha = .55) +
+  geom_hline(yintercept = .95, linetype = 2, linewidth = .35, colour = "grey30") +
+  geom_point(aes(shape = method), alpha = .75, size = 1.5, stroke = .5) +
+  scale_x_log10() + scale_colour_manual(values = pal) + scale_shape_manual(values = shp) +
+  facet_wrap(~ scheme, ncol = 2) +
+  labs(
+       x = "mean interval width (log scale)", y = "coverage probability") +
+  theme_pub() + guides(colour = guide_legend(nrow = 4), shape = guide_legend(nrow = 4))
+sav(p, "Fig4", 11.0, 6.2)
+
+d <- T6[T6$method %in% BOUNDARY_CI_METHODS, ]
+d$non_excl <- d$prop_include_zero
+d$bal <- labBal(d$pi1)
+p <- ggplot(d, aes(n, non_excl, colour = method, group = method)) +
+  geom_hline(yintercept = .95, linetype = 2, linewidth = .4, colour = "grey30") +
+  geom_line(linewidth = .5, alpha = .85) + geom_point(aes(shape = method), size = 1.3, stroke = .5) +
+  scale_colour_manual(values = pal) + scale_shape_manual(values = shp) +
+  scale_x_log10(breaks = sort(unique(d$n))) +
+  facet_grid(scheme + p1 ~ bal, labeller = labeller(p1 = labP)) +
+  labs(
+       x = "sample size n (log scale)", y = "proportion not excluding independence") +
+  theme_pub() + guides(colour = guide_legend(nrow = 4), shape = guide_legend(nrow = 4))
+sav(p, "Fig5", 11.0, 9.3)
+
+lab5 <- c(A_tea_tasting = "Tea tasting (n = 8)", B_birthwt_ht = "Low birth weight x hypertension (n = 189)",
+          C_birthwt_sub40 = "Subsample (n = 40)", D_birthwt_smoke = "Low birth weight x smoking (n = 189)",
+          E_titanic = "Titanic survival x sex (n = 2201)")
+d <- R1[!is.na(R1$lower) & R1$method %in% MAIN_CI_METHODS, ]
+d$dataset <- factor(d$dataset, levels = names(lab5), labels = lab5)
+d$method <- factor(d$method, levels = rev(names(pal)))
+fam <- function(m) {
+  m <- as.character(m)
+  ifelse(grepl("^Exact", m), "Exact",
+  ifelse(grepl("^(NCP|Fisher-z|Wald)", m), "Analytic",
+  ifelse(grepl("^Boot", m), "Bootstrap",
+  ifelse(grepl("^Bayes", m), "Bayesian", "Sufficient bootstrap"))))
+}
+d$family <- factor(fam(d$method),
+                   levels = c("Analytic", "Bootstrap", "Bayesian",
+                              "Sufficient bootstrap", "Exact"))
+p <- ggplot(d, aes(y = method, colour = family)) +
+  geom_vline(xintercept = 0, linewidth = .45, colour = "grey25") +
+  geom_errorbarh(aes(xmin = lower, xmax = upper), height = 0, linewidth = .7) +
+  geom_point(aes(x = V_hat), shape = 124, size = 2) +
+  scale_colour_manual(values = c(Analytic = "#D55E00", Bootstrap = "#0072B2",
+                                 Bayesian = "#009E73", `Sufficient bootstrap` = "#7F7F7F",
+                                 Exact = "#000000")) +
+  facet_wrap(~ dataset, ncol = 2, scales = "free_x") +
+  labs(
+       x = "Cramer's V", y = NULL) +
+  theme_pub(9.5) + theme(legend.position = "bottom")
+sav(p, "Fig6", 11.0, 10.2)
+
+d <- iv[iv$target_V > 0, ]
+d <- aggregate(width_mean ~ scheme + method + n + target_V, d, mean)
+p <- ggplot(d, aes(n, width_mean, colour = method, group = method)) +
+  geom_line(linewidth = .5) + geom_point(aes(shape = method), size = 1.2, stroke = .5) +
+  scale_colour_manual(values = pal) + scale_shape_manual(values = shp) +
+  scale_x_log10(breaks = sort(unique(d$n))) +
+  facet_grid(scheme ~ target_V, labeller = labeller(target_V = labV)) +
+  labs(
+       x = "sample size n (log scale)", y = "mean interval width") +
+  theme_pub() + guides(colour = guide_legend(nrow = 4), shape = guide_legend(nrow = 4))
+sav(p, "FigS1", 11.0, 7.0)
+
+d <- iv[iv$target_V > 0, ]
+ms <- rbind(data.frame(scheme=d$scheme, method=d$method, rate=d$miss_low, side="misses below (interval too high)"),
+            data.frame(scheme=d$scheme, method=d$method, rate=d$miss_high, side="misses above (interval too low)"))
+ms <- aggregate(rate ~ scheme + method + side, ms, mean)
+p <- ggplot(ms, aes(rate, method, fill = side)) +
+  geom_col(position = "dodge", width = .7) +
+  scale_fill_manual(values = c("#D55E00", "#0072B2")) +
+  facet_wrap(~ scheme, ncol = 2) +
+  labs(x = "mean one-sided miss rate", y = NULL) +
+  theme_pub()
+sav(p, "FigS2", 11.0, 6.5)
+
+d <- T1; d$lab <- d$method
+p <- ggplot(d, aes(reorder(lab, -covu_mean_abs_dev), covu_mean_abs_dev,
+                   fill = scheme)) +
+  geom_col(position = "dodge", width = .72) + coord_flip() +
+  scale_fill_manual(values = c("product-binomial" = "#0072B2", "multinomial" = "#D55E00")) +
+  labs(
+       x = NULL, y = "mean absolute deviation of coverage") +
+  theme_pub()
+sav(p, "FigS3", 11.0, 6.5)
+
+P1 <- read.csv(paste0(D, "cramerV_P1_estimator_summary.csv"))
+P1 <- P1[P1$estimator %in% names(epal), ]
+P1$lab <- elab[P1$estimator]
+p <- ggplot(P1, aes(reorder(lab, -mean_mse), mean_mse, fill = scheme)) +
+  geom_col(position = "dodge", width = .72) + coord_flip() +
+  scale_fill_manual(values = c("product-binomial" = "#0072B2", "multinomial" = "#D55E00")) +
+  labs(
+       x = NULL, y = "mean squared error") +
+  theme_pub()
+sav(p, "FigS4", 11.0, 5.2)
+
+d <- R1[!is.na(R1$width), ]
+d$dataset <- factor(d$dataset, levels = names(lab5), labels = lab5)
+p <- ggplot(d, aes(reorder(method, width), width, fill = fam(method))) +
+  geom_col(width = .72) + coord_flip() +
+  scale_fill_manual(values = c(Analytic = "#D55E00", Bootstrap = "#0072B2",
+                               Bayesian = "#009E73", `Sufficient bootstrap` = "#7F7F7F",
+                               Exact = "#000000")) +
+  facet_wrap(~ dataset, ncol = 2, scales = "free_x") +
+  labs(x = NULL, y = "interval width") +
+  theme_pub(9.5)
+sav(p, "FigS5", 11.0, 9.0)
+
+d <- S7
+d$cond <- paste0("n = ", d$n, ", p1 = ", formatC(d$p1, format = "f", digits = 2))
+d$setting <- paste0(d$n_post, " draws, bw x", formatC(d$bw_factor, format = "f", digits = 1))
+p <- ggplot(d, aes(setting, false_excl_HPD, group = cond, colour = cond)) +
+  geom_hline(yintercept = .05, linetype = 2, colour = "grey30") +
+  geom_line(linewidth = .6) + geom_point(size = 2) +
+  scale_colour_manual(values = c("#0072B2", "#D55E00", "#009E73", "#CC79A7")) +
+  labs(
+       x = NULL, y = "false-exclusion rate") +
+  theme_pub() + theme(axis.text.x = element_text(angle = 20, hjust = 1))
+sav(p, "FigS6", 11.0, 5.5)
+
+
+
+gs <- Sys.which(c("gs", "gswin64c", "gswin32c")); gs <- gs[nzchar(gs)][1]
+if (!is.na(gs) && nzchar(gs)) {
+  for (p in list.files(OUT, pattern = "\\.pdf$", full.names = TRUE)) {
+    info <- system2("pdfinfo", shQuote(p), stdout = TRUE, stderr = FALSE)
+    sz <- regmatches(info, regexpr("Page size:.*", info))
+    wh <- as.numeric(regmatches(sz, gregexpr("[0-9.]+", sz))[[1]][1:2])
+    if (length(wh) == 2 && all(is.finite(wh))) {
+      s <- min(170 * 72 / 25.4 / wh[1], 225 * 72 / 25.4 / wh[2])
+      tmp <- paste0(p, ".tmp")
+      system2(gs, c("-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite",
+        paste0("-sOutputFile=", shQuote(tmp)),
+        sprintf("-dDEVICEWIDTHPOINTS=%.2f", wh[1] * s), sprintf("-dDEVICEHEIGHTPOINTS=%.2f", wh[2] * s),
+        "-dFIXEDMEDIA", "-dEmbedAllFonts=true", "-dSubsetFonts=true", "-dPDFSETTINGS=/prepress",
+        "-c", shQuote(sprintf("<</BeginPage{%.6f %.6f scale}>> setpagedevice", s, s)), "-f", shQuote(p)))
+      if (file.exists(tmp) && file.info(tmp)$size > 1000) file.rename(tmp, p)
+    }
+  }
+  say("Submission figures scaled to 170 mm width.\n")
+} else {
+  say("Ghostscript not found: submission figures left at design size (11 in wide);\n",
+      "  scale them uniformly to 170 mm width before submission.\n")
+}
+say("Submission figures written to: ", normalizePath(OUT), "\n")
+})
+}
+.tm_bolum4_sekiller()
+} 
+
+if (isTRUE(RUN_ICP)) {
+.tm_bolum5_icp <- section_timer("bolum5_icp")
+
+ICFG <- list(
+  designs   = list(c(10L, 10L), c(20L, 20L), c(40L, 40L), c(10L, 30L)),
+
+  B_PRIMARY        = NULL,
+  N_POST_PRIMARY   = NULL,
+  B_REFERENCE      = 20000L,
+  N_POST_REFERENCE = 20000L,
+
+  S         = 10L,
+  S_GRID    = c(10L, 50L, 100L),
+  S_STAB_DESIGN = c(20L, 20L),
+
+  LEVEL     = 0.95,
+  GRID_UNIF = 121L,
+  GRID_EDGE = 20L,
+  GRID_SIZES = c(121L, 241L, 481L),
+  GRID_DESIGN = c(20L, 20L),
+  INNER_LO  = 0.05,
+  INNER_HI  = 0.95,
+  V_NONNULL = 0.05,
+  EPS_GRID  = 10^seq(-1, -12),
+  MN_N       = 20L,
+  MN_GRID_PI = 25L,
+  MN_GRID_P  = 25L,
+  MN_GRID_EDGE = 8L,
+  SEED      = 20260810L
+)
+
+if (isTRUE(CFG$SMOKE_TEST)) {
+  ICFG$designs    <- list(c(5L, 5L), c(6L, 6L))
+  ICFG$S          <- 2L
+  ICFG$S_GRID     <- c(2L, 4L)
+  ICFG$S_STAB_DESIGN <- c(5L, 5L)
+  ICFG$B_REFERENCE      <- 200L
+  ICFG$N_POST_REFERENCE <- 500L
+  ICFG$GRID_UNIF  <- 21L
+  ICFG$GRID_EDGE  <- 5L
+  ICFG$GRID_SIZES <- c(21L, 41L)
+  ICFG$GRID_DESIGN <- c(5L, 5L)
+  ICFG$MN_N <- 8L; ICFG$MN_GRID_PI <- 9L; ICFG$MN_GRID_P <- 9L
+  ICFG$MN_GRID_EDGE <- 3L
+  ICFG$EPS_GRID   <- 10^seq(-1, -6)
+}
+
+B_PRI  <- if (is.null(ICFG$B_PRIMARY)) CFG$N_BOOT else ICFG$B_PRIMARY
+NP_PRI <- if (is.null(ICFG$N_POST_PRIMARY)) CFG$N_POST else ICFG$N_POST_PRIMARY
+
+icp_grid <- function(n_unif, n_edge, eps_min = 1e-6) {
+  e <- 10^seq(log10(eps_min), log10(0.02), length.out = n_edge)
+  sort(unique(c(seq(0, 1, length.out = n_unif), e, 1 - e)))
+}
+
+icp_coverage_at <- function(en, p1, p2, s_use = NULL) {
+  v <- V_pop_pb(p1, p2, en$pi1)
+  w <- as.vector(tcrossprod(stats::dbinom(0:en$n1, en$n1, p1),
+                            stats::dbinom(0:en$n2, en$n2, p2)))
+  S <- en$S; M <- en$M
+  keep <- if (is.null(s_use)) seq_len(M * S) else
+    as.vector(outer(seq_len(M), (seq_len(s_use) - 1L) * M, "+"))
+  cov <- as.vector(crossprod(w, (en$Lo[, keep, drop = FALSE] <= v) &
+                               (v <= en$Up[, keep, drop = FALSE])))
+  list(V = v, coverage = rowMeans(matrix(cov, nrow = M)))
+}
+
+icp_stream_mcse_at <- function(en, p1, p2) {
+  v <- V_pop_pb(p1, p2, en$pi1)
+  w <- as.vector(tcrossprod(stats::dbinom(0:en$n1, en$n1, p1),
+                            stats::dbinom(0:en$n2, en$n2, p2)))
+  cov <- as.vector(crossprod(w, (en$Lo <= v) & (v <= en$Up)))
+  cs <- matrix(cov, nrow = en$M)
+  sdv <- apply(cs, 1L, stats::sd)
+  list(V = v, coverage = rowMeans(cs), mcse = sdv / sqrt(en$S))
+}
+
+icp_scan_all <- function(en, p_grid, inner_lo, inner_hi, v_nonnull,
+                         n_refine = 11L, n_regions = 6L, n_rounds = 2L,
+                         n_jumps = 6L) {
+  M <- en$M; G <- length(p_grid); LAY <- c("full", "interior", "nonnull")
+  Wa <- vapply(p_grid, function(p) stats::dbinom(0:en$n1, en$n1, p),
+               numeric(en$n1 + 1L))
+  Wb <- vapply(p_grid, function(p) stats::dbinom(0:en$n2, en$n2, p),
+               numeric(en$n2 + 1L))
+  Lo <- en$Lo; Up <- en$Up; pi1 <- en$pi1
+
+  rows <- foreach(i = seq_len(G), .errorhandling = "stop") %dopar% {
+    p1 <- p_grid[i]
+    cv <- matrix(NA_real_, G, M); vv <- numeric(G)
+    for (j in seq_len(G)) {
+      p2 <- p_grid[j]
+      v <- V_pop_pb(p1, p2, pi1); vv[j] <- v
+      w <- as.vector(tcrossprod(Wa[, i], Wb[, j]))
+      cv[j, ] <- rowMeans(matrix(as.vector(crossprod(w, (Lo <= v) & (v <= Up))),
+                                 nrow = M))
+    }
+    list(cv = cv, vv = vv)
+  }
+  C <- array(NA_real_, c(G, G, M)); Vm <- matrix(NA_real_, G, G)
+  for (i in seq_len(G)) { C[i, , ] <- rows[[i]]$cv; Vm[i, ] <- rows[[i]]$vv }
+  rm(rows)
+
+  ok1 <- p_grid >= inner_lo & p_grid <= inner_hi
+  inr <- outer(ok1, ok1, "&")
+  masks <- list(full = matrix(TRUE, G, G), interior = inr,
+                nonnull = inr & (Vm >= v_nonnull))
+
+  best <- matrix(Inf, M, 3L); arg <- matrix(NA_real_, M, 6L)
+  upd <- function(m, k, cv, p1v, p2v) {
+    w <- which.min(cv)
+    if (length(w) && is.finite(cv[w]) && cv[w] < best[m, k]) {
+      best[m, k] <<- cv[w]
+      arg[m, 2L * k - 1L] <<- p1v[w]; arg[m, 2L * k] <<- p2v[w]
+    }
+  }
+  gp1 <- rep(p_grid, times = G); gp2 <- rep(p_grid, each = G)
+  for (k in seq_len(3L)) for (m in seq_len(M)) {
+    cm <- as.vector(C[, , m]); cm[!as.vector(masks[[k]])] <- Inf
+    upd(m, k, cm, gp1, gp2)
+  }
+
+  cand <- list()
+  for (k in seq_len(3L)) for (m in seq_len(M)) {
+    cm <- as.vector(C[, , m]); cm[!as.vector(masks[[k]])] <- Inf
+    nf <- sum(is.finite(cm)); if (!nf) next
+    for (w in order(cm)[seq_len(min(n_regions, nf))])
+      cand[[length(cand) + 1L]] <- c(gp1[w], gp2[w])
+  }
+  for (m in seq_len(M)) {
+    cm <- C[, , m]
+    for (dd in list(list(d = abs(cm[-1, , drop = FALSE] - cm[-G, , drop = FALSE]),
+                         nr = G - 1L, sh = 1L),
+                    list(d = abs(cm[, -1, drop = FALSE] - cm[, -G, drop = FALSE]),
+                         nr = G, sh = 2L))) {
+      dv <- as.vector(dd$d); if (!length(dv)) next
+      for (w in order(dv, decreasing = TRUE)[seq_len(min(n_jumps, length(dv)))]) {
+        i <- ((w - 1L) %% dd$nr) + 1L; j <- ((w - 1L) %/% dd$nr) + 1L
+        cand[[length(cand) + 1L]] <-
+          if (dd$sh == 1L) c(mean(p_grid[c(i, i + 1L)]), p_grid[j])
+          else             c(p_grid[i], mean(p_grid[c(j, j + 1L)]))
+      }
+    }
+  }
+  rm(C)
+  coords <- unique(round(do.call(rbind, cand), 12))
+
+  sp <- if (G > 1L) max(diff(p_grid)) else 0.05
+  for (rd in seq_len(n_rounds)) {
+    h <- sp / (2^(rd - 1L))
+    pts <- do.call(rbind, lapply(seq_len(nrow(coords)), function(r) {
+      g1 <- seq(coords[r, 1] - h, coords[r, 1] + h, length.out = n_refine)
+      g2 <- seq(coords[r, 2] - h, coords[r, 2] + h, length.out = n_refine)
+      g1 <- pmin(1, pmax(0, g1)); g2 <- pmin(1, pmax(0, g2))
+      as.matrix(expand.grid(p1 = g1, p2 = g2, KEEP.OUT.ATTRS = FALSE))
+    }))
+    pts <- unique(round(pts, 12))
+    R <- foreach(t = seq_len(nrow(pts)), .combine = rbind,
+                 .errorhandling = "stop") %dopar% {
+      r <- icp_coverage_at(en, pts[t, 1], pts[t, 2])
+      c(pts[t, 1], pts[t, 2], r$V, r$coverage)
+    }
+    if (is.null(dim(R))) R <- matrix(R, nrow = 1)
+    p1r <- R[, 1]; p2r <- R[, 2]; vr <- R[, 3]
+    ir <- p1r >= inner_lo & p1r <= inner_hi & p2r >= inner_lo & p2r <= inner_hi
+    msk <- list(full = rep(TRUE, length(vr)), interior = ir,
+                nonnull = ir & (vr >= v_nonnull))
+    for (k in seq_len(3L)) for (m in seq_len(M)) {
+      cv <- R[, 3L + m]; cv[!msk[[k]]] <- Inf
+      upd(m, k, cv, p1r, p2r)
+    }
+    nxt <- list()
+    for (k in seq_len(3L)) for (m in seq_len(M))
+      if (is.finite(arg[m, 2L * k - 1L]))
+        nxt[[length(nxt) + 1L]] <- c(arg[m, 2L * k - 1L], arg[m, 2L * k])
+    coords <- unique(round(do.call(rbind, nxt), 12))
+  }
+
+  out <- data.frame(method = en$methods, stringsAsFactors = FALSE)
+  for (k in seq_len(3L)) {
+    out[[paste0("GridMin_", LAY[k])]] <- best[, k]
+    out[[paste0("argp1_", LAY[k])]] <- arg[, 2L * k - 1L]
+    out[[paste0("argp2_", LAY[k])]] <- arg[, 2L * k]
+  }
+  out
+}
+
+
+
+
+icp_enumerate_mn <- function(n, B, n_post, S, level, tag) {
+  TB <- enumerate_tables_mn(n); T <- TB$T; M <- length(METHOD_LEVELS)
+  fp <- paste(CFG$CODE_VERSION, FUN_HASH, "mn", n, B, n_post, S, level,
+              CFG$DEGENERATE_RULE, ICFG$SEED, sep = "|")
+  ck <- file.path(DIRS$chk, "icp", sprintf("enmn_%s_%d.rds", tag, n))
+  if (!dir.exists(dirname(ck))) dir.create(dirname(ck), recursive = TRUE)
+  if (file.exists(ck)) {
+    old <- try(readRDS(ck), silent = TRUE)
+    if (!inherits(old, "try-error") && identical(old$fp, fp)) {
+      CHECKPOINTS_REUSED <<- CHECKPOINTS_REUSED + 1L
+      say(sprintf("   [kontrol noktasi] mn %s n=%d yeniden kullanildi\n", tag, n))
+      return(old$en)
+    }
+  }
+  sd0 <- ICFG$SEED; rule <- CFG$DEGENERATE_RULE
+  nc <- min(CFG$N_CORES, T)
+  if (nc > 1L) { cl <- makeCluster(nc); registerDoParallel(cl); export_to_workers(cl)
+  } else registerDoSEQ()
+  Mx <- TB$M
+  one_table <- function(t) {
+    cnt <- Mx[t, ]
+    tab <- matrix(c(cnt[1], cnt[2], cnt[3], cnt[4]), nrow = 2, byrow = TRUE)
+    lo <- up <- numeric(M * S)
+    for (s in seq_len(S)) {
+      r <- analyse_table(tab, "multinomial", B = B, n_post = n_post,
+                         level = level, rule = rule,
+                         seed = sd0 + 7919L * s + 13L * t)
+      cols <- (s - 1L) * M + seq_len(M)
+      lo[cols] <- r$lower; up[cols] <- r$upper
+    }
+    c(lo, up)
+  }
+  res <- foreach(t = seq_len(T), .combine = rbind, .errorhandling = "stop") %dopar% one_table(t)
+  if (nc > 1L) stopCluster(cl)
+  Lo <- res[, seq_len(M * S), drop = FALSE]
+  Up <- res[, M * S + seq_len(M * S), drop = FALSE]
+  bad <- !valid_ci(Lo, Up)
+  Lo[bad] <- Inf; Up[bad] <- -Inf
+  en <- list(Lo = Lo, Up = Up, n = n, S = S, M = M, B = B, n_post = n_post,
+             tabs = TB, methods = METHOD_LEVELS)
+  saveRDS(list(fp = fp, en = en), ck)
+  en
+}
+
+
+
+icp_enumerate <- function(n1, n2, B, n_post, S, level, tag) {
+  n <- n1 + n2; T <- (n1 + 1L) * (n2 + 1L); M <- length(METHOD_LEVELS)
+  fp <- paste(CFG$CODE_VERSION, FUN_HASH, n1, n2, B, n_post, S, level,
+              CFG$DEGENERATE_RULE, ICFG$SEED, sep = "|")
+  ck <- file.path(DIRS$chk, "icp", sprintf("en_%s_%d_%d.rds", tag, n1, n2))
+  if (!dir.exists(dirname(ck))) dir.create(dirname(ck), recursive = TRUE)
+  if (file.exists(ck)) {
+    old <- try(readRDS(ck), silent = TRUE)
+    if (!inherits(old, "try-error") && identical(old$fp, fp)) {
+      CHECKPOINTS_REUSED <<- CHECKPOINTS_REUSED + 1L
+      say(sprintf("   [kontrol noktasi] %s (%d,%d) yeniden kullanildi\n",
+                  tag, n1, n2))
+      return(old$en)
+    }
+  }
+  tabs <- expand.grid(a = 0:n1, b = 0:n2)
+  sd0  <- ICFG$SEED
+  rule <- CFG$DEGENERATE_RULE
+  nc <- min(CFG$N_CORES, T)
+  if (nc > 1L) { cl <- makeCluster(nc); registerDoParallel(cl); export_to_workers(cl)
+  } else registerDoSEQ()
+  one_table <- function(t) {
+    a <- tabs$a[t]; b <- tabs$b[t]
+    tab <- matrix(c(a, b, n1 - a, n2 - b), nrow = 2, byrow = TRUE)
+    lo <- up <- numeric(M * S)
+    for (s in seq_len(S)) {
+      r <- analyse_table(tab, "product-binomial", B = B, n_post = n_post,
+                         level = level, rule = rule,
+                         seed = sd0 + 7919L * s + 101L * a + b)
+      cols <- (s - 1L) * M + seq_len(M)
+      lo[cols] <- r$lower; up[cols] <- r$upper
+    }
+    c(lo, up)
+  }
+  res <- foreach(t = seq_len(T), .combine = rbind, .errorhandling = "stop") %dopar% one_table(t)
+  if (nc > 1L) stopCluster(cl)
+  Lo <- res[, seq_len(M * S), drop = FALSE]
+  Up <- res[, M * S + seq_len(M * S), drop = FALSE]
+  bad <- !valid_ci(Lo, Up)
+  Lo[bad] <- Inf; Up[bad] <- -Inf
+  en <- list(Lo = Lo, Up = Up, n1 = n1, n2 = n2, pi1 = n1 / n, S = S, M = M,
+             B = B, n_post = n_post, methods = METHOD_LEVELS)
+  saveRDS(list(fp = fp, en = en), ck)
+  en
+}
+
+icp_scan_wrapper <- function(en, p_grid) {
+  nc <- min(CFG$N_CORES, length(p_grid))
+  if (nc > 1L) { cl <- makeCluster(nc); registerDoParallel(cl); export_to_workers(cl)
+                 clusterExport(cl, c("en"), envir = environment())
+  } else registerDoSEQ()
+  on.exit(if (nc > 1L) stopCluster(cl), add = TRUE)
+  icp_scan_all(en, p_grid, ICFG$INNER_LO, ICFG$INNER_HI, ICFG$V_NONNULL)
+}
+
+say("\n")
+say(strrep("=", 72), "\n")
+say(" Exact coverage by complete enumeration; grid-minimum coverage\n")
+say(strrep("=", 72), "\n")
+say(sprintf("Designs: %s | streams: %d | primary B = %d | reference B = %d\n",
+            paste(sapply(ICFG$designs, function(d) sprintf("(%d,%d)", d[1], d[2])),
+                  collapse = " "), ICFG$S, B_PRI, ICFG$B_REFERENCE),
+    sprintf("Grid: %d points (sensitivity: %s)\n",
+            length(icp_grid(ICFG$GRID_UNIF, ICFG$GRID_EDGE)),
+            paste(ICFG$GRID_SIZES, collapse = ", ")))
+
+ICHK <- file.path(DIRS$chk, "icp")
+if (isTRUE(CFG$FRESH_START) && dir.exists(ICHK)) unlink(ICHK, recursive = TRUE)
+
+p_grid  <- icp_grid(ICFG$GRID_UNIF, ICFG$GRID_EDGE)
+icp_all <- list(); slice_all <- list(); bnd_all <- list()
+grid_all <- list(); sstab_all <- list()
+
+SETTINGS <- list(
+  list(tag = "primary",   B = B_PRI,              NP = NP_PRI),
+  list(tag = "reference", B = ICFG$B_REFERENCE,   NP = ICFG$N_POST_REFERENCE))
+
+for (st in SETTINGS) {
+ say(sprintf("\n--- %s ayar: B = %d, N_POST = %d ---\n", st$tag, st$B, st$NP))
+ for (dg in ICFG$designs) {
+  n1 <- dg[1]; n2 <- dg[2]; n <- n1 + n2
+  T <- (n1 + 1L) * (n2 + 1L); M <- length(METHOD_LEVELS)
+  say(sprintf("\n n = %d (n1 = %d, n2 = %d): %d tablo x %d akis\n",
+              n, n1, n2, T, ICFG$S))
+  t0 <- Sys.time()
+  en <- icp_enumerate(n1, n2, st$B, st$NP, ICFG$S, ICFG$LEVEL, st$tag)
+  say(sprintf("   sayim: %s\n", fmt_hms(as.numeric(difftime(Sys.time(), t0, units = "secs")))))
+
+  t0 <- Sys.time()
+  a <- icp_scan_wrapper(en, p_grid)
+  icp_all[[length(icp_all) + 1L]] <- cbind(
+    data.frame(setting = st$tag, n = n, n1 = n1, n2 = n2, S = ICFG$S,
+               B = st$B, n_post = st$NP, n_grid = length(p_grid),
+               stringsAsFactors = FALSE), a)
+  say(sprintf("   tarama: %s | GridMin < 1e-10 olan: %d / %d\n",
+              fmt_hms(as.numeric(difftime(Sys.time(), t0, units = "secs"))),
+              sum(a$GridMin_full < 1e-10), M))
+
+  for (pth_nm in c("(0,eps)", "(eps,2eps)", "(1-eps,1)", "(1-2eps,1-eps)")) {
+    for (e in ICFG$EPS_GRID) {
+      pp <- switch(pth_nm,
+                   "(0,eps)"          = c(0, e),
+                   "(eps,2eps)"       = c(e, min(2 * e, 1)),
+                   "(1-eps,1)"        = c(1 - e, 1),
+                   "(1-2eps,1-eps)"   = c(max(1 - 2 * e, 0), 1 - e))
+      r <- icp_coverage_at(en, pp[1], pp[2])
+      bnd_all[[length(bnd_all) + 1L]] <- data.frame(
+        setting = st$tag, scheme = "product-binomial", n = n, n1 = n1, n2 = n2,
+        method = METHOD_LEVELS, boundary_path = pth_nm, epsilon = e,
+        p1 = pp[1], p2 = pp[2], true_V = r$V, coverage = r$coverage,
+        row.names = NULL, stringsAsFactors = FALSE)
+    }
+  }
+
+  if (identical(st$tag, "primary") &&
+      identical(as.integer(c(n1, n2)), as.integer(ICFG$GRID_DESIGN))) {
+    for (gs in ICFG$GRID_SIZES) {
+      pg <- icp_grid(gs, ICFG$GRID_EDGE)
+      ag <- icp_scan_wrapper(en, pg)
+      grid_all[[length(grid_all) + 1L]] <- cbind(
+        data.frame(n = n, n1 = n1, n2 = n2, n_grid = length(pg),
+                   grid_unif = gs, stringsAsFactors = FALSE),
+        ag[, c("method", "GridMin_full", "GridMin_interior", "GridMin_nonnull")])
+    }
+  }
+
+  if (identical(st$tag, "primary")) {
+    for (p1f in c(0.10, 0.30)) {
+      p2g <- seq(0.002, 0.998, length.out = 500)
+      sl <- do.call(rbind, lapply(p2g, function(p2) {
+        r <- icp_coverage_at(en, p1f, p2)
+        data.frame(n = n, n1 = n1, n2 = n2, p1 = p1f, p2 = p2, V = r$V,
+                   method = METHOD_LEVELS, coverage = r$coverage, row.names = NULL)
+      }))
+      slice_all[[length(slice_all) + 1L]] <- sl
+    }
+  }
+ }
+}
+
+mn_rows <- list()
+{
+  nmn <- ICFG$MN_N
+  say(sprintf("\n--- multinomial tam sayim: n = %d (%d tablo) ---\n",
+              nmn, choose(nmn + 3L, 3L)))
+  t0 <- Sys.time()
+  en_mn <- icp_enumerate_mn(nmn, B_PRI, NP_PRI, ICFG$S, ICFG$LEVEL, "primary")
+  say(sprintf("   sayim: %s\n",
+              fmt_hms(as.numeric(difftime(Sys.time(), t0, units = "secs")))))
+  t0 <- Sys.time()
+  edge <- 10^seq(-6, -2, length.out = ICFG$MN_GRID_EDGE)
+  gpi <- seq(0, 1, length.out = ICFG$MN_GRID_PI + 2L)
+  gpi <- gpi[-c(1L, length(gpi))]
+  gpi <- sort(unique(c(gpi, edge, 1 - edge)))
+  gp  <- sort(unique(c(seq(0, 1, length.out = ICFG$MN_GRID_P), edge, 1 - edge)))
+  nc <- min(CFG$N_CORES, length(gpi) * length(gp)^2)
+  if (nc > 1L) { cl <- makeCluster(nc); registerDoParallel(cl)
+                 export_to_workers(cl)
+                 clusterExport(cl, "en_mn", envir = environment())
+  } else registerDoSEQ()
+  amn <- scan_coverage_mn(en_mn, gpi, gp, ICFG$INNER_LO, ICFG$INNER_HI,
+                          ICFG$V_NONNULL)
+  if (nc > 1L) stopCluster(cl)
+  mn_rows[[1L]] <- cbind(
+    data.frame(scheme = "multinomial", setting = "primary", n = nmn,
+               S = ICFG$S, B = B_PRI, n_post = NP_PRI,
+               n_grid_pi = length(gpi), n_grid_p = length(gp),
+               stringsAsFactors = FALSE), amn)
+  say(sprintf("   tarama: %s | GridMin < 1e-10 olan: %d / %d\n",
+              fmt_hms(as.numeric(difftime(Sys.time(), t0, units = "secs"))),
+              sum(amn$GridMin_full < 1e-10), length(METHOD_LEVELS)))
+}
+
+{
+  d <- ICFG$S_STAB_DESIGN; Smax <- max(ICFG$S_GRID)
+  say(sprintf("\n--- S kararlilik analizi: (%d,%d), S = %s ---\n",
+              d[1], d[2], paste(ICFG$S_GRID, collapse = ", ")))
+  t0 <- Sys.time()
+  en_max <- icp_enumerate(d[1], d[2], B_PRI, NP_PRI, Smax, ICFG$LEVEL, "sstab")
+  say(sprintf("   sayim (S = %d): %s\n", Smax,
+              fmt_hms(as.numeric(difftime(Sys.time(), t0, units = "secs")))))
+  {
+    a_ref <- icp_scan_wrapper(en_max, p_grid)
+    mc <- list()
+    for (k in c("full", "interior", "nonnull")) {
+      pp1 <- a_ref[[paste0("argp1_", k)]]; pp2 <- a_ref[[paste0("argp2_", k)]]
+      for (m in seq_along(METHOD_LEVELS)) {
+        if (!is.finite(pp1[m])) next
+        r <- icp_stream_mcse_at(en_max, pp1[m], pp2[m])
+        mc[[length(mc) + 1L]] <- data.frame(
+          n = d[1] + d[2], n1 = d[1], n2 = d[2], S = en_max$S, B = B_PRI,
+          layer = k, method = METHOD_LEVELS[m], p1 = pp1[m], p2 = pp2[m],
+          true_V = r$V, coverage = r$coverage[m], stream_mcse = r$mcse[m],
+          row.names = NULL, stringsAsFactors = FALSE)
+      }
+    }
+    MCS <- do.call(rbind, mc)
+    write.csv(MCS, pth("X8_stream_mcse_at_minima.csv"), row.names = FALSE)
+    say(sprintf("   akis MCSE'si: %d nokta | en buyuk = %.4f\n",
+                nrow(MCS), max(MCS$stream_mcse, na.rm = TRUE)))
+  }
+  for (s_use in ICFG$S_GRID) {
+    en_s <- en_max
+    keep <- as.vector(outer(seq_len(en_max$M), (seq_len(s_use) - 1L) * en_max$M, "+"))
+    en_s$Lo <- en_max$Lo[, keep, drop = FALSE]
+    en_s$Up <- en_max$Up[, keep, drop = FALSE]
+    en_s$S <- s_use
+    as_ <- icp_scan_wrapper(en_s, p_grid)
+    sstab_all[[length(sstab_all) + 1L]] <- cbind(
+      data.frame(n = d[1] + d[2], n1 = d[1], n2 = d[2], S = s_use,
+                 B = B_PRI, stringsAsFactors = FALSE),
+      as_[, c("method", "GridMin_full", "GridMin_interior", "GridMin_nonnull")])
+  }
+}
+
+ICP  <- do.call(rbind, icp_all)
+SLIC <- do.call(rbind, slice_all)
+BND  <- do.call(rbind, bnd_all)
+GRD  <- do.call(rbind, grid_all)
+SST  <- do.call(rbind, sstab_all)
+MNG  <- do.call(rbind, mn_rows)
+write.csv(ICP,  pth("X1_gridmin_summary.csv"),      row.names = FALSE)
+write.csv(SLIC, pth("X2_coverage_slices.csv"),      row.names = FALSE)
+write.csv(BND,  pth("X3_boundary_convergence.csv"), row.names = FALSE)
+write.csv(GRD,  pth("X4_grid_sensitivity.csv"),     row.names = FALSE)
+write.csv(SST,  pth("X5_stream_stability.csv"),     row.names = FALSE)
+write.csv(MNG,  pth("X7_gridmin_multinomial.csv"),  row.names = FALSE)
+say(sprintf("\nKaydedildi: X1 (%d satir), X2 (%d), X3 (%d), X4 (%d), X5 (%d), X7 (%d)\n",
+            nrow(ICP), nrow(SLIC), nrow(BND), nrow(GRD), nrow(SST), nrow(MNG)))
+
+SHOW <- c("Exact-CP-Projection", "NCP-2sided", "Fisher-z-n3", "Boot-percentile",
+          "Suff-percentile", "Bayes-Jeffreys-HPD")
+.bal <- sort(unique(SLIC$n[SLIC$n1 == SLIC$n2]))
+.bal <- head(.bal, 2L)
+d <- SLIC[SLIC$method %in% SHOW & SLIC$n1 == SLIC$n2 & SLIC$n %in% .bal, ]
+d$method <- factor(d$method, levels = SHOW)
+d$panel  <- factor(sprintf("n = %d,  p1 = %.2f", d$n, d$p1))
+pal7 <- c("Exact-CP-Projection" = "#000000",
+          "NCP-2sided" = "#D55E00", "Fisher-z-n3" = "#E69F00",
+          "Boot-percentile" = "#0072B2", "Suff-percentile" = "#7F7F7F",
+          "Bayes-Jeffreys-HPD" = "#009E73")
+if (!nrow(d)) {
+  say("Figure 7 skipped: no balanced design in the ICP output.\n")
+} else {
+p <- ggplot(d, aes(p2, coverage, colour = method)) +
+  annotate("rect", xmin = -Inf, xmax = Inf, ymin = .925, ymax = .975,
+           fill = "grey88", alpha = .55) +
+  geom_hline(yintercept = .95, linetype = 2, linewidth = .35, colour = "grey30") +
+  geom_line(linewidth = .55) +
+  scale_colour_manual(values = pal7) +
+  scale_y_continuous(limits = c(0, 1)) +
+  facet_wrap(~ panel, ncol = 2) +
+  labs(x = expression(p[2]), y = "exact coverage probability") +
+  theme_bw(10.5) +
+  theme(legend.position = "bottom", legend.title = element_blank(),
+        panel.grid.minor = element_blank(),
+        strip.background = element_rect(fill = "grey95", colour = "grey65"),
+        strip.text = element_text(face = "bold", size = 9))
+ggsave(pth("F7_exact_coverage.pdf"), p, width = 10.0, height = 6.4, device = cairo_pdf)
+ggsave(pth("F7_exact_coverage.png"), p, width = 10.0, height = 6.4, dpi = 300)
+say("Saved: F7_exact_coverage.{pdf,png}\n")
+}
+
+.tm_bolum5_icp()
+} 
+
+TOTAL_SECONDS <- as.numeric(difftime(Sys.time(), TOTAL_START, units = "secs"))
+.nm <- sort(ls(envir = SECTION_TIMES))
+say("\n", strrep("=", 72), "\n")
+say(" Calisma suresi / wall-clock time\n")
+say(strrep("=", 72), "\n")
+for (k in .nm)
+  say(sprintf("  %-28s %s\n", k, fmt_hms(get(k, envir = SECTION_TIMES))))
+say(sprintf("  %-28s %s\n", "TOPLAM", fmt_hms(TOTAL_SECONDS)))
+say(sprintf("  %-28s %d\n", "yeniden kullanilan kontrol nk.",
+            if (exists("CHECKPOINTS_REUSED")) CHECKPOINTS_REUSED else 0L))
+say(sprintf("  %-28s %d\n", "cekirdek", CFG$N_CORES))
+say(strrep("=", 72), "\n")
+if (exists("TIMING_ROWS") || TRUE) {
+  tm <- data.frame(section = c(.nm, "TOTAL"),
+                   seconds = c(vapply(.nm, function(k) get(k, envir = SECTION_TIMES),
+                                      numeric(1)), TOTAL_SECONDS),
+                   n_cores = CFG$N_CORES,
+                   checkpoints_reused =
+                     if (exists("CHECKPOINTS_REUSED")) CHECKPOINTS_REUSED else NA_integer_,
+                   row.names = NULL)
+  write.csv(tm, pth("X6_runtime.csv"), row.names = FALSE)
+  say(sprintf("Kaydedildi: %s\n", basename(pth("X6_runtime.csv"))))
+}
