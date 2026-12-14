@@ -1,3 +1,4 @@
+#Codes
 RUN_SIMULATION <- TRUE     
 RUN_REALDATA   <- TRUE     
 RUN_HPD        <- TRUE     
